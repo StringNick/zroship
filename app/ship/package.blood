@@ -1,9 +1,11 @@
 Package {
-    name: "ship"
-    entry: "ship.main"
+    name: "zroship"
+    entry: "zroship.main"
     version: "0.1.0"
     deps: [
         Dep { name: "ship_patch" },
-        Dep { name: "ship_encode" }
+        Dep { name: "ship_encode" },
+        Dep { name: "ship_pack", caps: [.Fs, .Env, .Process] },
+        Dep { name: "ship_install", caps: [.Fs] }
     ]
 }

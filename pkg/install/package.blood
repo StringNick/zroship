@@ -1,0 +1,5 @@
+Package {
+    name: "ship_install"
+    version: "0.1.0"
+    deps: [Dep { name: "ship_patch" }]
+}

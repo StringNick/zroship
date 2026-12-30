@@ -1,0 +1,34 @@
+namespace zroship
+
+test "custom UI cancels at block boundary and before publication, headless resumes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ship_retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let data = std.Vec.zeroed_u8(65539u64)
+        data[65537] = 1u8
+        std.sys.Fs.write("$root/old", [])?
+        std.sys.Fs.write("$root/new", data)?
+        stream_create("$root/old", "$root/new", "$root/patch", 65536u64)?
+        let job = ship_install.Update {
+            base: "$root/old", patch: "$root/patch", output: "$root/out", resume: "$root/stage",
+            expected_target: .Some(std.crypto.sha256(data))
+        }
+        let stopped = false
+        ship_install.apply_with(job, |p| !(p.phase == .Applying && p.done == 65536u64)) catch {
+            ship_patch.StreamError.Cancelled => { stopped = true }
+            e => { fail e }
+        }
+        assert stopped && !std.sys.Fs.exists(job.output)?
+        assert std.sys.Fs.stat(job.resume)?.len == 65536u64
+        stopped = false
+        ship_install.apply_with(job, |p| p.phase != .Publishing) catch {
+            ship_patch.StreamError.Cancelled => { stopped = true }
+            e => { fail e }
+        }
+        assert stopped && !std.sys.Fs.exists(job.output)?
+        ship_install.apply(job)?
+        assert ship_patch.bytes_eq(std.sys.Fs.read(job.output)?, data)
+        assert !std.sys.Fs.exists(job.resume)?
+    }
+}

@@ -6,10 +6,10 @@ Create and apply binary patches with Blood 0.0.28. No ZrowUI checkout, C++ encod
 
 ```sh
 mkdir -p target
-blood build app/ship --dev -o target/ship
-target/ship delta create old.bin new.bin -o change.zrwd
-target/ship delta inspect change.zrwd
-target/ship delta apply old.bin change.zrwd -o restored.bin
+blood build app/ship --dev -o target/zroship
+target/zroship delta create old.bin new.bin -o change.zrwd
+target/zroship delta inspect change.zrwd
+target/zroship delta apply old.bin change.zrwd -o restored.bin
 cmp new.bin restored.bin
 ```
 

@@ -1,0 +1,347 @@
+namespace ship_pack
+
+// Headless macOS .pkg installer builder using system pkgbuild and productbuild.
+
+const PKGBUILD_BIN: str = "/usr/bin/pkgbuild"
+const PRODUCTBUILD_BIN: str = "/usr/bin/productbuild"
+const COMPONENT_PKG_NAME: str = "component.pkg"
+const INSTALL_LOCATION: str = "/Applications"
+const TEMP_PREFIX: str = "ship-pack"
+const COPY_CHUNK_BYTES: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum PackErrorKind {
+    Config
+    Io
+    Process
+    OutputExists
+}
+
+@derive(Eq, Show)
+pub struct PackError {
+    pub kind: PackErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacInstaller {
+    pub app: str
+    pub title: str
+    pub identifier: str
+    pub version: str
+    pub background: str = ""
+    pub dark_background: str = ""
+}
+
+fn pack_err(kind: PackErrorKind, message: str) -> PackError {
+    PackError { kind: kind, message: message.clone() }
+}
+
+fn io_err(context: str, err: std.sys.IoError) -> PackError {
+    PackError { kind: .Io, message: "$context: $err" }
+}
+
+fn trim_trailing_slashes(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    trimmed
+}
+
+fn path_basename(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    let b = std.bytes.of_str(trimmed)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == 0x2fu8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let start = idx + 1u64
+            if start >= trimmed.len() { "" } else { trimmed[start..trimmed.len()].clone() }
+        }
+        .None => trimmed
+    }
+}
+
+fn path_dirname(path: str) -> str {
+    std.path.parent(path) catch { std.NotFound => "." }
+}
+
+fn has_xml_invalid_ctrl(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 0x20u8 && c != 0x09u8 && c != 0x0au8 && c != 0x0du8 {
+            return true
+        }
+    }
+    false
+}
+
+fn has_forbidden_token_char(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == 0x2fu8 || c == 0x5cu8 {
+            return true
+        }
+    }
+    false
+}
+
+fn has_forbidden_filename_char(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == 0x2fu8 || c == 0x5cu8 {
+            return true
+        }
+    }
+    false
+}
+
+fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+fn build_distribution_xml(config: MacInstaller, background: str, dark: str) -> str {
+    let ident = xml_escape(config.identifier)
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<installer-gui-script minSpecVersion=\"2\">\n"
+    xml.push("<title>${xml_escape(config.title)}</title>\n<options customize=\"never\" require-scripts=\"false\"/>\n")
+    if !background.is_empty() {
+        xml.push("<background file=\"${xml_escape(background)}\" alignment=\"bottomleft\" scaling=\"proportional\"/>\n")
+        xml.push("<background-darkAqua file=\"${xml_escape(dark)}\" alignment=\"bottomleft\" scaling=\"proportional\"/>\n")
+    }
+    xml.push("<choices-outline><line choice=\"default\"><line choice=\"pkg\"/></line></choices-outline>\n")
+    xml.push("<choice id=\"default\"/><choice id=\"pkg\" visible=\"false\"><pkg-ref id=\"$ident\"/></choice>\n")
+    xml.push("<pkg-ref id=\"$ident\" version=\"${xml_escape(config.version)}\" onConclusion=\"none\">$COMPONENT_PKG_NAME</pkg-ref>\n")
+    xml.push("</installer-gui-script>\n")
+    xml
+}
+
+fn ensure_absent(path: str) needs { std.sys.Fs } fails { PackError } {
+    let exists = try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => { fail io_err("stat output $path", e) }
+    }
+    if exists {
+        fail pack_err(.OutputExists, "output already exists: $path")
+    }
+}
+
+fn validate_config(config: MacInstaller, output: str) -> (str, str) needs { std.sys.Fs } fails { PackError } {
+    let app_path = trim_trailing_slashes(config.app)
+    if app_path.len() == 0u64 || app_path == "." || app_path == ".." || app_path == "/" {
+        fail pack_err(.Config, "app path must be a non-empty .app bundle path")
+    }
+    let app_name = path_basename(app_path)
+    if app_name.len() <= 4u64 || !app_name.ends_with(".app") {
+        fail pack_err(.Config, "app bundle path must end with .app: $app_path")
+    }
+    let app_st = std.sys.Fs.lstat(app_path) catch {
+        e => { fail io_err("stat app bundle $app_path", e) }
+    }
+    if app_st.kind != .Dir {
+        fail pack_err(.Config, "app bundle must be a directory: $app_path")
+    }
+
+    if config.title.trim().len() == 0u64 || has_xml_invalid_ctrl(config.title) {
+        fail pack_err(.Config, "title must be non-empty valid XML text")
+    }
+    if config.identifier.len() == 0u64 || has_forbidden_token_char(config.identifier) {
+        fail pack_err(.Config, "identifier must be non-empty without whitespace, slashes, or control characters")
+    }
+    if config.version.len() == 0u64 || has_forbidden_token_char(config.version) {
+        fail pack_err(.Config, "version must be non-empty without whitespace, slashes, or control characters")
+    }
+
+    if output.len() == 0u64 || output.ends_with("/") || output == "." || output == ".." {
+        fail pack_err(.Config, "output path must be a non-empty .pkg file path")
+    }
+    let out_name = path_basename(output)
+    if out_name.len() <= 4u64 || !out_name.ends_with(".pkg") {
+        fail pack_err(.Config, "output path must end with .pkg: $output")
+    }
+    let app_real = std.sys.Fs.resolve(app_path) catch { e => { fail io_err("resolve app", e) } }
+    let output_real = std.sys.Fs.resolve(output) catch { e => { fail io_err("resolve output", e) } }
+    if std.text.ascii_lower_str(output_real).starts_with("${std.text.ascii_lower_str(app_real)}/") {
+        fail pack_err(.Config, "installer output must be outside the app bundle")
+    }
+    ensure_absent(output)?
+
+    let bg_name = ""
+    if config.background.len() > 0u64 {
+        let bg_st = std.sys.Fs.lstat(config.background) catch {
+            e => { fail io_err("stat background image ${config.background}", e) }
+        }
+        if bg_st.kind != .File {
+            fail pack_err(.Config, "background image must be a regular file: ${config.background}")
+        }
+        let candidate = path_basename(config.background)
+        if candidate.len() == 0u64 || candidate == "." || candidate == ".." || has_forbidden_filename_char(candidate) {
+            fail pack_err(.Config, "background image filename is invalid: ${config.background}")
+        }
+        bg_name = candidate
+    }
+
+    if !config.dark_background.is_empty() && bg_name.is_empty() { fail pack_err(.Config, "dark_background requires background") }
+    (app_path, bg_name)
+}
+
+fn create_private_temp_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let base = match std.sys.Env.var_non_empty("TMPDIR") {
+        .Some(v) => trim_trailing_slashes(v)
+        .None => "/tmp"
+    }
+    let pid = std.sys.Process.pid()
+    for attempt in 0u64..1024u64 {
+        let dir = "$base/$TEMP_PREFIX-$pid-$attempt"
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => { fail io_err("create temp dir $dir", e) }
+        }
+        if created { return dir }
+    }
+    fail pack_err(.Io, "failed to create unique private temp dir under $base")
+}
+
+fn write_file_create_new(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { PackError } {
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_p, .CreateNew, mode) catch {
+        e => { fail io_err("create $path", e) }
+    }
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) { fail io_err("write $path", e) }
+    if closed is .Err(e) { fail io_err("close $path", e) }
+}
+
+fn copy_file_no_clobber(src: str, dst: str, mode: u32) needs { std.sys.Fs } fails { PackError } {
+    let input = std.sys.Fs.open(src, .ReadNonBlockNoFollow) catch { e => { fail io_err("open $src", e) } }
+    defer std.sys.Fs.close_quiet(move input)
+    let st = std.sys.Fs.stat_fd(input) catch { e => { fail io_err("stat $src", e) } }
+    if st.kind != .File { fail pack_err(.Config, "not a file: $src") }
+    let file = std.sys.AtomicFile.create(dst, mode) catch { e => { fail io_err("stage $dst", e) } }
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
+    let copied = try {
+        let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK_BYTES)
+        while std.sys.Fs.read_some(input, mut buf)? != 0u64 {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            buf.clear()
+        }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    let result = try {
+        copied?
+        closed?
+        std.sys.Fs.link_os(temp, std.path.OsPath.from_str(dst))?
+    }
+    let cleanup = try std.sys.Fs.remove_os(temp)
+    if result is .Err(e) { fail io_err("publish $dst", e) }
+    if cleanup is .Err(e) { fail io_err("published $dst but could not remove staging file", e) }
+}
+
+fn run_tool(program: str, args: [str]) needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            let detail = if output.stderr.trim().len() > 0u64 {
+                output.stderr.trim()
+            } else {
+                output.stdout.trim()
+            }
+            fail pack_err(.Process, "$program failed: $detail")
+        }
+        e => {
+            fail pack_err(.Process, "failed to run $program: $e")
+        }
+    }
+}
+
+pub fn build_macos(config: MacInstaller, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let validated = validate_config(config, output)?
+    let app_path = validated.0
+    let bg_name = validated.1
+
+    let temp_dir = create_private_temp_dir()?
+    let result = try {
+        let packages_dir = std.path.join(temp_dir, "packages")
+        let resources_dir = std.path.join(temp_dir, "resources")
+        let component_pkg = std.path.join(packages_dir, COMPONENT_PKG_NAME)
+        let dist_xml_path = std.path.join(temp_dir, "distribution.xml")
+        let staged_pkg = std.path.join(temp_dir, "installer.pkg")
+
+        std.sys.Fs.create_dir_mode(packages_dir, 0o700u32) catch {
+            e => { fail io_err("create packages dir $packages_dir", e) }
+        }
+
+        let pkgbuild_args = [
+            "--component", app_path,
+            "--identifier", config.identifier.clone(),
+            "--version", config.version.clone(),
+            "--install-location", INSTALL_LOCATION,
+            component_pkg
+        ]
+        run_tool(PKGBUILD_BIN, pkgbuild_args)?
+
+        let has_bg = bg_name.len() > 0u64
+        if has_bg {
+            std.sys.Fs.create_dir_mode(resources_dir, 0o700u32) catch {
+                e => { fail io_err("create resources dir $resources_dir", e) }
+            }
+            let bg_dst = std.path.join(resources_dir, bg_name)
+            copy_file_no_clobber(config.background, bg_dst, 0o644u32)?
+        }
+
+        let dark = if !config.dark_background.is_empty() && config.dark_background != config.background {
+            let name = path_basename(config.dark_background)
+            if name == "." || name == ".." || name.is_empty() || has_forbidden_filename_char(name) { fail pack_err(.Config, "invalid dark background") }
+            let filename = "dark-$name"
+            copy_file_no_clobber(config.dark_background, std.path.join(resources_dir, filename), 0o644u32)?
+            filename
+        } else { bg_name.clone() }
+        let dist_xml = build_distribution_xml(config, bg_name, dark)
+        write_file_create_new(dist_xml_path, std.bytes.of_str(dist_xml), 0o644u32)?
+
+        if has_bg {
+            let pb_args = [
+                "--distribution", dist_xml_path,
+                "--package-path", packages_dir,
+                "--resources", resources_dir,
+                staged_pkg.clone()
+            ]
+            run_tool(PRODUCTBUILD_BIN, pb_args)?
+        } else {
+            let pb_args = [
+                "--distribution", dist_xml_path,
+                "--package-path", packages_dir,
+                staged_pkg.clone()
+            ]
+            run_tool(PRODUCTBUILD_BIN, pb_args)?
+        }
+
+        let parent = path_dirname(output)
+        if parent.len() > 0u64 && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => { fail io_err("create output dir $parent", e) }
+            }
+        }
+        copy_file_no_clobber(staged_pkg, output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(temp_dir)
+    result?
+    if cleanup is .Err(e) { fail io_err("remove temporary directory", e) }
+}

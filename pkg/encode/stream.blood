@@ -1,0 +1,37 @@
+namespace ship_encode
+
+pub fn stream_start(header: ship_patch.StreamHeader) -> Vec<u8> fails { ship_patch.StreamError } {
+    if header.size > std.i64.MAX.to_u64() || header.base_size > std.i64.MAX.to_u64() { fail .InvalidHeader }
+    if !ship_patch.valid_block(header.block) { fail .BlockLimit }
+    let out = std.bytes.Bytes.new()
+    out.push_str("ZRWSBLK1")
+    out.push_u64_le(header.block)
+    out.push_u64_le(header.base_size)
+    out.push_u64_le(header.size)
+    out.push_bytes(header.base_hash)
+    out.push_bytes(header.target_hash)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A record is self-contained except for the matching range of the original file.
+pub fn stream_record(base: [u8], target: [u8]) -> Vec<u8> fails { ship_patch.StreamError } {
+    if target.len() == 0u64 || target.len() > ship_patch.MAX_BLOCK || base.len() > ship_patch.MAX_BLOCK { fail .BlockLimit }
+    let op = 0u32
+    let payload: Vec<u8> = []
+    if base.len() < target.len() || !ship_patch.bytes_eq(base[0u64..target.len()], target) {
+        let frame = zstd_encode_frame(target, base, 21u8, true) catch { e => { fail .Codec(e) } }
+        if frame.len() < target.len() {
+            op = if base.len() == 0u64 { 2u32 } else { 3u32 }
+            payload = move frame
+        } else {
+            op = 1u32
+            payload = ship_patch.copy_bytes_vec(target)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(op)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(std.crypto.sha256(target))
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

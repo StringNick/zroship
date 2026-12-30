@@ -1,0 +1,182 @@
+namespace ship_install
+
+@derive(Copy, Eq, Show)
+pub enum Phase { CheckingPatch, CheckingBase, Resuming, Applying, Verifying, Publishing }
+
+@derive(Copy)
+pub struct Progress {
+    pub phase: Phase
+    pub done: u64
+    pub total: u64
+}
+
+pub struct Update {
+    pub base: str
+    pub patch: str
+    pub output: str
+    pub resume: str = ""
+    pub max_block: u64 = ship_patch.MAX_BLOCK
+    pub expected_target: Option<[u8; 32]> = .None
+}
+
+fn notify(report: (Progress) -> bool, phase: Phase, done: u64, total: u64) fails { ship_patch.StreamError } {
+    if !report(Progress { phase: phase, done: done, total: total }) { fail .Cancelled }
+}
+
+pub fn regular_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail .InvalidStage }
+    st.len
+}
+
+pub fn hash_range(fd: std.os.Fd, size: u64, block: u64, phase: Phase, report: (Progress) -> bool) -> [u8; 32]
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    if !ship_patch.valid_block(block) { fail .BlockLimit }
+    let hash = std.crypto.Sha256.new()
+    let pos = 0u64
+    notify(report, phase, pos, size)?
+    while pos < size {
+        let bytes = std.sys.Fs.read_exact_at(fd, pos, std.num.min(block, size - pos))?
+        hash.update(bytes.view_of())
+        pos += bytes.len()
+        notify(report, phase, pos, size)?
+    }
+    hash.finish()
+}
+
+fn checked_header(fd: std.os.Fd, limit: u64, report: (Progress) -> bool) -> ship_patch.StreamHeader
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let size = regular_size(fd)?
+    if size < ship_patch.STREAM_HEADER + ship_patch.STREAM_TRAILER { fail .InvalidHeader }
+    let raw = std.sys.Fs.read_exact_at(fd, 0u64, ship_patch.STREAM_HEADER)?
+    let header = ship_patch.stream_header(raw, limit)?
+    let end = size - ship_patch.STREAM_TRAILER
+    let digest = hash_range(fd, end, header.block, .CheckingPatch, report)?
+    let trailer = std.sys.Fs.read_exact_at(fd, end, ship_patch.STREAM_TRAILER)?
+    if !ship_patch.bytes_eq(digest, trailer) { fail .BadChecksum }
+    header
+}
+
+fn read_bytes(fd: std.os.Fd, pos: u64, n: u64, end: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    if pos > end || n > end - pos { fail .InvalidBlock }
+    std.sys.Fs.read_exact_at(fd, pos, n)?
+}
+
+pub fn inspect(path: str) -> ship_patch.StreamHeader needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = checked_header(fd, ship_patch.MAX_BLOCK, |_p| true)?
+    let size = regular_size(fd)?
+    if size < ship_patch.STREAM_TRAILER { fail .InvalidHeader }
+    let end = size - ship_patch.STREAM_TRAILER
+    let pos = ship_patch.STREAM_HEADER
+    let offset = 0u64
+    while offset < h.size {
+        let row = read_bytes(fd, pos, ship_patch.BLOCK_HEADER, end)?
+        let record = h.record(offset, row)?
+        pos += ship_patch.BLOCK_HEADER + record.payload
+        offset += record.size
+    }
+    if pos != end { fail .InvalidBlock }
+    h
+}
+
+fn restore(base: std.os.Fd, patch: std.os.Fd, stage: std.os.Fd, h: ship_patch.StreamHeader,
+    end: u64, report: (Progress) -> bool) needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let saved = regular_size(stage)?
+    if saved > h.size { fail .InvalidPrefix }
+    let offset = 0u64
+    let pos = ship_patch.STREAM_HEADER
+    while offset < h.size {
+        let row = read_bytes(patch, pos, ship_patch.BLOCK_HEADER, end)?
+        let record = h.record(offset, row)?
+        pos += ship_patch.BLOCK_HEADER
+        if record.payload > end - pos { fail .InvalidBlock }
+        if offset + record.size <= saved {
+            notify(report, .Resuming, offset, saved)?
+            let existing = std.sys.Fs.read_exact_at(stage, offset, record.size)?
+            if !record.verify(existing) { fail .InvalidPrefix }
+        } else {
+            notify(report, .Applying, offset, h.size)?
+            let bytes = read_bytes(patch, pos, record.payload, end)?
+            let old = if (record.op == .Reuse || record.op == .Prefix) && offset < h.base_size {
+                std.sys.Fs.read_exact_at(base, offset, std.num.min(h.block, h.base_size - offset))?
+            } else { [] }
+            let decoded = record.decode(old, bytes)?
+            let skip = if saved > offset { saved - offset } else { 0u64 }
+            if skip != 0u64 {
+                let existing = std.sys.Fs.read_exact_at(stage, offset, skip)?
+                if !ship_patch.bytes_eq(existing, decoded.view_of()[0u64..skip]) { fail .InvalidPrefix }
+            }
+            let _ = std.sys.Fs.write_at(stage, offset + skip, decoded.view_of()[skip..record.size])?
+        }
+        offset += record.size
+        pos += record.payload
+    }
+    if pos != end { fail .InvalidBlock }
+    notify(report, .Applying, h.size, h.size)?
+    let actual = hash_range(stage, h.size, h.block, .Verifying, report)?
+    if regular_size(stage)? != h.size || !ship_patch.bytes_eq_32(actual, h.target_hash) { fail .WrongTarget }
+    std.sys.Fs.sync(stage, .Ordered)?
+}
+
+fn check_stage(stage: std.os.Fd, base: std.os.Fd, patch: std.os.Fd, path: std.path.OsPath)
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let st = std.sys.Fs.stat_fd(stage)?
+    let id = st.file_id()
+    if st.kind != .File || st.nlink != 1u64 || id.is_none() || id == std.sys.Fs.stat_fd(base)?.file_id() ||
+        id == std.sys.Fs.stat_fd(patch)?.file_id() || id != std.sys.Fs.stat_os(path)?.file_id() { fail .InvalidStage }
+}
+
+/// Runs synchronously on the caller's thread. False cancels before publication.
+pub fn apply_with(update: Update, report: (Progress) -> bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    if std.sys.Fs.exists(update.output)? || update.resume == update.output { fail .InvalidStage }
+    if !update.resume.is_empty() {
+        let out = std.sys.Fs.resolve(update.output)?
+        let stage = std.sys.Fs.resolve(update.resume)?
+        if std.text.ascii_lower_str(out) == std.text.ascii_lower_str(stage) { fail .InvalidStage }
+    }
+    let patch = std.sys.Fs.open(update.patch, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move patch)
+    let h = checked_header(patch, update.max_block, report)?
+    if update.expected_target is .Some(expected) {
+        if !ship_patch.bytes_eq_32(h.target_hash, expected) { fail .WrongTarget }
+    }
+    let base = std.sys.Fs.open(update.base, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move base)
+    if regular_size(base)? != h.base_size { fail .WrongBase }
+    let hash = hash_range(base, h.base_size, h.block, .CheckingBase, report)?
+    if !ship_patch.bytes_eq_32(hash, h.base_hash) { fail .WrongBase }
+    let patch_size = regular_size(patch)?
+    if patch_size < ship_patch.STREAM_TRAILER { fail .InvalidHeader }
+    let resumable = !update.resume.is_empty()
+    let path = if resumable {
+        std.path.OsPath.from_str(update.resume)
+    } else {
+        let file = std.sys.AtomicFile.create(update.output, 0o600u32)?
+        let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+        std.sys.Fs.close(move fd)?
+        tmp
+    }
+    errdefer { if !resumable { let _ = try std.sys.Fs.remove_os(path) } }
+    {
+        let stage = std.sys.Fs.open_mode_os(path, if resumable { .ReadWriteCreateNoFollow } else { .ReadWriteNoFollow }, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move stage)
+        std.sys.Fs.lock(stage, .ExclusiveNonBlocking)?
+        check_stage(stage, base, patch, path)?
+        if std.sys.Fs.exists(update.output)? { fail .InvalidStage }
+        restore(base, patch, stage, h, patch_size - ship_patch.STREAM_TRAILER, report)?
+        let snapshot = std.sys.Fs.stat_fd(stage)?
+        notify(report, .Publishing, h.size, h.size)?
+        if snapshot != std.sys.Fs.stat_fd(stage)? { fail .InvalidStage }
+        check_stage(stage, base, patch, path)?
+        std.sys.Fs.link_os(path, std.path.OsPath.from_str(update.output))?
+    }
+    std.sys.Fs.remove_os(path) catch { _ => { fail .PublishedCleanupPending } }
+}
+
+pub fn apply(update: Update) needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    apply_with(update, |_p| true)?
+}

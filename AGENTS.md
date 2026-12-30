@@ -16,7 +16,7 @@ Read `AGENTS.local.md` when present. Keep `CLAUDE.md` as a relative symlink to `
 
 ## Verification
 
-- Run one Blood command at a time per checkout. Use `blood test pkg/<package>/...` while iterating.
+- Run one Blood command at a time per checkout. Use `blood test pkg/<package>/` while iterating.
 - Run `blood check`, `blood lint`, and the relevant tests before merging code. Build and run any changed executable.
 - For format changes, test existing D6 and D7 fixtures as well as new round trips. Compare reconstructed bytes with the expected output.
 - Test a wrong base, truncated input, and corrupt payloads. Check that failed updates leave the active version intact.
