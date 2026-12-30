@@ -1,6 +1,6 @@
 # Third-party notices
 
-The patch and encode packages and their fixtures derive from ZrowUI (`370bbe71f723087bd02927bb9bbec6f7f587087b`). The path normalization tables include Unicode data.
+The patch, encode, client and desktop release code and fixtures derive in part from ZrowUI (`370bbe71f723087bd02927bb9bbec6f7f587087b`). The path normalization tables include Unicode data.
 
 ## ZrowUI
 
