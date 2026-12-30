@@ -1,0 +1,8 @@
+{
+  "app": "Demo.app",
+  "identifier": "org.example.demo",
+  "version": "1.0.0",
+  "title": "Demo",
+  "background": "images/light.png",
+  "dark_background": "images/dark.png"
+}

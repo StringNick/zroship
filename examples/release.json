@@ -1,0 +1,8 @@
+{
+  "app": "org.example.demo",
+  "name": "Demo",
+  "executable": "Demo",
+  "version": "1.0.0",
+  "main_binary": "/usr/bin/true",
+  "updates": {"url": "https://example.org/updates", "deltas": 2, "default_channel": "canary"}
+}

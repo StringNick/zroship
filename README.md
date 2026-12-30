@@ -30,3 +30,19 @@ sh tests/check.sh
 ```
 
 This builds the CLI and static library, checks the generated header, and applies the same patch through the CLI and a C11 consumer. It requires Blood, a C compiler, and Python 3.
+
+## Large files and custom update interfaces
+
+```sh
+zroship stream create old.pak new.pak -o level.patch --block 262144
+zroship stream inspect level.patch
+zroship stream apply old.pak level.patch -o restored.pak --resume level.partial --events
+```
+
+This opt-in format uses independent same-offset blocks. Each block reuses the old bytes, stores raw data, or carries a Zstd frame. Choose a power of two from 64 KiB to 1 MiB. The block limit bounds input per record, not process RSS. Applying writes one complete new file. The verified partial file becomes the output without copying it again. Use a private directory, a distinct stage and output, and a filesystem with hard links.
+
+The synchronous `ship_install.apply` has no UI. Use `apply_with` for progress and cancellation, as in the [compiled example](app/ship/headless_tests.blood). Read the [update skill](skills/zroship-update/SKILL.md) before embedding. Run `python3 tests/large_stream.py target/zroship` separately to interrupt and resume an update larger than 2 GiB.
+
+## Installers and channels
+
+Build an unsigned macOS installer with `zroship pack macos examples/installer.json -o Demo.pkg`. Supply an existing application and artwork. Blood hosts call `ship_pack.build_macos` directly. The separate `ship_release` package builds app bundles, assets, DMGs, full archives, component releases, and channel metadata. See the [release skill](skills/zroship-release/SKILL.md) and [release configuration](examples/release.json). Local artifacts are not notarized or published automatically.

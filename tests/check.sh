@@ -12,3 +12,4 @@ cmp include/ship_raw.h target/ship_raw.h
 python3 tests/cli.py target/zroship target/abi-test
 python3 tests/stream.py target/zroship
 python3 tests/installer.py target/zroship
+python3 tests/release.py target/zroship

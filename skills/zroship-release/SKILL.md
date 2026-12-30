@@ -1,0 +1,12 @@
+---
+name: zroship-release
+description: Package a prebuilt app with zroship, make macOS installers with custom backgrounds, and test a channel before publication.
+---
+
+Use Blood 0.0.28. Run `blood pkg fetch`, then `blood build app/ship --dev -o target/zroship`. Add `target` to PATH.
+
+For an existing `.app`, run `zroship pack macos examples/installer.json -o Demo.pkg`. Change the paths to match your working directory. Both images are optional. If only `background` is present, both appearances use it. Use `pkgutil --expand-full Demo.pkg expanded` to check `Distribution`, `Resources`, and the application under `component.pkg/Payload`. A local unsigned installer is not a signed release.
+
+For a desktop release from a main binary use `examples/release.json`. Set `app`, `name`, `executable`, `main_binary` and `updates.url`. Use `zroship assets --config CONFIG --platform all --out icons` with `icons.source` set to the master PNG. Use `zroship pack --config CONFIG --platform windows --out stage` for a portable Windows directory, not a signed MSIX.
+
+Check a macOS release locally with `zroship release --config CONFIG --channel canary --build-num 1 --no-build --ad-hoc --out dist`. Repeat after changing the binary and increment the build. Inspect the channel's `latest.json` and verify that the delta hash matches the uploaded bytes. Keep `.zroship/` beside the config between builds. A clean cache produces a full release. Use `--dry-run` to check settings. Do not publish, notarize, or handle production credentials without approval.

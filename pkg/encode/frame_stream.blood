@@ -1,0 +1,131 @@
+namespace ship_encode
+
+@derive(Copy, Eq, Show)
+pub struct ZstdEncodeConfig {
+    pub source_size: u64
+    pub window_log: u8
+    pub patch: bool
+    pub strict_window: bool
+}
+
+
+
+priv struct ZstdLongState {
+    window_log: u8
+    prefix: Vec<u8>
+    buf: Vec<u8>
+}
+
+/// Streaming single-frame encoder with pledged source size (dispatches to `zstd_long_encode_frame`
+/// for `window_log > 23` or `prefix.len() > 8 MiB` without allocating an unused `std.compress.zstd.Encoder`).
+pub struct ZstdStreamEncoder {
+    std_enc: Option<std.compress.zstd.Encoder>
+    long_state: Option<ZstdLongState>
+    pledged: u64
+    consumed: u64
+    finished: bool
+    failed: bool
+}
+
+pub fn zstd_stream_encoder_new(config: ZstdEncodeConfig, prefix: [u8]) -> ZstdStreamEncoder fails { ship_patch.ZstdError } {
+    if (config.source_size >= ship_patch.ZSTD_CONTENT_SIZE_ERROR) { fail .InvalidConfig }
+    if (config.window_log < ship_patch.ZSTD_MIN_WINDOW_LOG || config.window_log > ship_patch.ZSTD_MAX_WINDOW_LOG) {
+        fail .InvalidWindowLog
+    }
+    if (config.strict_window && config.window_log > ship_patch.ZSTD_MAX_ENCODE_WINDOW_LOG) {
+        fail .InvalidWindowLog
+    }
+    if (!config.patch && prefix.len() != 0u64) { fail .InvalidConfig }
+    let eff = ship_patch.zstd_effective_encode_window_log(config.window_log)
+    let use_long = eff > ZSTD_STD_ENCODE_MAX_WINDOW_LOG || prefix.len() > ZSTD_STD_ENCODE_MAX_PREFIX
+    if (use_long) {
+        let lp: Vec<u8> = []
+        if (config.patch && prefix.len() > 0u64) {
+            lp.push_bytes(prefix)
+        }
+        return ZstdStreamEncoder {
+            std_enc: .None
+            long_state: .Some(ZstdLongState {
+                window_log: eff
+                prefix: move lp
+                buf: Vec.with_capacity_u8(std.num.min(config.source_size, 65536u64))
+            })
+            pledged: config.source_size
+            consumed: 0u64
+            finished: false
+            failed: false
+        }
+    }
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: eff.to_u64()
+        checksum: true
+        content_size: .Some(config.source_size)
+    }
+    let inner = if (config.patch && prefix.len() > 0u64) {
+        std.compress.zstd.Encoder.with_dict(opts, std.compress.zstd.Dict.raw_content(prefix))
+    } else {
+        std.compress.zstd.Encoder.with_options(opts)
+    }
+    ZstdStreamEncoder {
+        std_enc: .Some(inner)
+        long_state: .None
+        pledged: config.source_size
+        consumed: 0u64
+        finished: false
+        failed: false
+    }
+}
+
+pub fn zstd_stream_encoder_push(mut e: ZstdStreamEncoder, input: [u8], mut out: Vec<u8>) fails { ship_patch.ZstdError } {
+    if (e.finished || e.failed) { fail .InvalidState }
+    if (input.len() > e.pledged - e.consumed) {
+        e.failed = true
+        fail .SizeMismatch
+    }
+    if (input.len() == 0u64) { return }
+    let lopt = std.mem.take(mut e.long_state)
+    if (lopt is .Some(ls)) {
+        ls.buf.push_bytes(input)
+        e.long_state = .Some(move ls)
+        e.consumed += input.len()
+        return
+    }
+    let sopt = std.mem.take(mut e.std_enc)
+    let .Some(inner) = sopt else {
+        e.failed = true
+        fail .InvalidState
+    }
+    inner.push(input, mut out)
+    e.std_enc = .Some(move inner)
+    e.consumed += input.len()
+}
+
+pub fn zstd_stream_encoder_finish(mut e: ZstdStreamEncoder, mut out: Vec<u8>) fails { ship_patch.ZstdError } {
+    if (e.finished || e.failed) { fail .InvalidState }
+    if (e.consumed != e.pledged) {
+        e.failed = true
+        fail .SizeMismatch
+    }
+    e.finished = true
+    let lopt = std.mem.take(mut e.long_state)
+    if (lopt is .Some(ls)) {
+        zstd_long_encode_frame_into(ls.buf.view_of(), ls.prefix.view_of(), ls.window_log, mut out) catch {
+            err => {
+                e.failed = true
+                fail err
+            }
+        }
+        return
+    }
+    let sopt = std.mem.take(mut e.std_enc)
+    let .Some(inner) = sopt else {
+        e.failed = true
+        fail .InvalidState
+    }
+    inner.finish_reuse(mut out) catch {
+        _ => {
+            e.failed = true
+            fail .SizeMismatch
+        }
+    }
+}
