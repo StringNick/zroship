@@ -10,3 +10,4 @@ target/
 *.dylib
 *.dll
 .DS_Store
+!app/ship/lib/libzroship_hdiff.a

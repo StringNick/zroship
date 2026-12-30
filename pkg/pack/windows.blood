@@ -1,0 +1,88 @@
+namespace ship_pack
+
+/// Single executable per-user NSIS installer. No elevated privileges or user scripts.
+@derive(Eq, Show, std.Json)
+pub struct WindowsInstaller {
+    pub binary: str
+    pub title: str
+    pub identifier: str
+    pub icon: str = ""
+    pub header: str = ""
+    pub welcome: str = ""
+}
+
+fn nsis_script(c: WindowsInstaller) -> str fails { PackError } {
+    let id = c.identifier
+    if id.is_empty() || id.len() > 80u64 || c.title.trim().is_empty() || c.title.len() > 128u64 {
+        fail pack_err(.Config, "invalid installer name")
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { continue }
+        if i == 0u64 || i + 1u64 == id.len() || (b != 45u8 && b != 46u8) { fail pack_err(.Config, "invalid installer identifier") }
+    }
+    for i in 0u64..c.title.len() {
+        let b = c.title.byte(i)
+        if b < 32u8 || b == 127u8 || b == 34u8 || b == 36u8 || b == 92u8 || b == 96u8 {
+            fail pack_err(.Config, "invalid installer title")
+        }
+    }
+    let s = "Unicode true\nRequestExecutionLevel user\n!include \"MUI2.nsh\"\nOutFile \"setup.exe\"\nName \"${c.title}\"\n"
+    s.push(r#"InstallDir "$LOCALAPPDATA\Programs\ship-"#)
+    s.push("$id\"\n")
+    if !c.icon.is_empty() { s.push("!define MUI_ICON \"app.ico\"\n") }
+    if !c.header.is_empty() { s.push("!define MUI_HEADERIMAGE\n!define MUI_HEADERIMAGE_BITMAP \"header.bmp\"\n") }
+    if !c.welcome.is_empty() { s.push("!define MUI_WELCOMEFINISHPAGE_BITMAP \"welcome.bmp\"\n") }
+    s.push(r#"!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_LANGUAGE "English"
+Section
+  SetOutPath "$INSTDIR"
+  File "app.exe"
+  CreateShortcut "$SMPROGRAMS\ship-"#)
+    s.push(id)
+    s.push(r#".lnk" "$INSTDIR\app.exe"
+SectionEnd
+"#)
+    s
+}
+
+pub fn build_windows(c: WindowsInstaller, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    if !output.ends_with(".exe") { fail pack_err(.Config, "use an .exe output") }
+    let script = nsis_script(c)?
+    ensure_absent(output)?
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        copy_file_no_clobber(c.binary, "$tmp/app.exe", 0o644u32)?
+        if !c.icon.is_empty() { copy_file_no_clobber(c.icon, "$tmp/app.ico", 0o644u32)? }
+        if !c.header.is_empty() { copy_file_no_clobber(c.header, "$tmp/header.bmp", 0o644u32)? }
+        if !c.welcome.is_empty() { copy_file_no_clobber(c.welcome, "$tmp/welcome.bmp", 0o644u32)? }
+        write_file_create_new("$tmp/setup.nsi", std.bytes.of_str(script), 0o600u32)?
+        let cmd = std.sys.command("makensis")
+        std.sys.in_dir(mut cmd, tmp)
+        std.sys.arg(mut cmd, if std.os.windows() { "/NOCONFIG" } else { "-NOCONFIG" })
+        std.sys.arg(mut cmd, "setup.nsi")
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output: log, .. } => { fail pack_err(.Process, "makensis failed: ${log.stderr}") }
+            e => { fail pack_err(.Process, "install NSIS 3 and put makensis on PATH: $e") }
+        }
+        copy_file_no_clobber("$tmp/setup.exe", output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    if cleanup is .Err(e) { fail io_err("remove temporary directory", e) }
+}
+
+test "NSIS branding uses fixed paths and does not expand user instructions" {
+    let c = WindowsInstaller { binary: "app.exe", title: "Demo", identifier: "dev.demo", icon: "user.ico", header: "user.bmp", welcome: "welcome.bmp" }
+    let script = nsis_script(c)?
+    assert script.contains("MUI_HEADERIMAGE_BITMAP") && script.contains("MUI_WELCOMEFINISHPAGE_BITMAP")
+    assert script.contains("MUI_ICON") && !script.contains("user.ico")
+    assert script.contains("ship-dev.demo.lnk") && script.contains("RequestExecutionLevel user")
+    c.title = "Demo\n!include"
+    assert (try nsis_script(c)).is_err()
+    c.title = "Demo"
+    c.identifier = "../demo"
+    assert (try nsis_script(c)).is_err()
+}

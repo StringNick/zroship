@@ -1,0 +1,5 @@
+{
+  "binary": "build/demo", "package": "demo", "version": "1.0.0",
+  "architecture": "amd64", "title": "Demo", "maintainer": "Demo <demo@example.org>",
+  "icon": "art/icon.png"
+}

@@ -2,6 +2,14 @@ Package {
     name: "zroship"
     entry: "zroship.main"
     version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["zr_cli_hdiff"]
+        macos: Link {
+            c_sources: ["c/hdiff.c"]
+            lib_dirs: ["lib"]
+            libs: ["zroship_hdiff", "c++"]
+        }
+    }
     deps: [
         Dep { name: "ship_patch" },
         Dep { name: "ship_encode" },

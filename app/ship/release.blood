@@ -307,7 +307,7 @@ fn run_dmg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, 
     0u8
 }
 
-fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, HDiffC } {
     if validate_flags(args, ["--config", "--channel", "--profile", "--build-num", "--out", "--target", "--component", "--notes", "--version", "--identity"], ["--notarize", "--upload", "--dmg", "--no-build", "--ad-hoc", "--dry-run", "--quiet", "--verbose"]) is .Err(msg) {
         print_err(msg)
         return 2u8
@@ -365,7 +365,7 @@ fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     }
     let res = try {
         if quiet {
-            ship_release.run_release(raw_cfg, opts)?
+            ship_release.run_release_with_hdiff(raw_cfg, opts, |move _event| ()) { a, b, cap => cli_hdiff(a, b, cap) }?
         } else { release_with_log(raw_cfg, opts, verbose)? }
     } catch {
         err => { print_err("release failed: ${err.message}"); return 1u8 }

@@ -1,0 +1,4 @@
+{
+  "binary": "build/Demo.exe", "identifier": "org.example.demo", "title": "Demo",
+  "icon": "art/icon.ico", "header": "art/header.bmp", "welcome": "art/welcome.bmp"
+}

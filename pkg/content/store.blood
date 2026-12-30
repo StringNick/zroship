@@ -1,0 +1,148 @@
+namespace ship_content
+
+// Immutable blocks shared by asset files and releases. Only digests become path components.
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub size: u64
+    pub block: u64
+    pub sha256: str
+    pub chunks: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContentError { InvalidManifest, BadChunk, BadFile, Cancelled, CleanupPending }
+
+fn valid_digest(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = s.byte(i)
+        if !(ship_patch.is_ascii_digit(c) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+fn validate(m: Manifest) fails { ContentError } {
+    if !ship_patch.valid_block(m.block) || !valid_digest(m.sha256) { fail .InvalidManifest }
+    let count = if m.size == 0u64 { 0u64 } else { (m.size - 1u64) / m.block + 1u64 }
+    if count != m.chunks.len() { fail .InvalidManifest }
+    for key in m.chunks { if !valid_digest(key) { fail .InvalidManifest } }
+}
+
+fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+fn cached(path: str, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return false }
+        e => { fail e }
+    }
+    if st.kind != .File { fail .BadChunk }
+    if st.len > ship_patch.MAX_BLOCK { return false }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, ship_patch.MAX_BLOCK)?
+    digest(data.view_of()) == key
+}
+
+/// Supply a block from a CDN, a local build, or another depot.
+pub fn put(root: str, key: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    if bytes.is_empty() || bytes.len() > ship_patch.MAX_BLOCK || digest(bytes) != key { fail .BadChunk }
+    let path = std.path.join(root, key)
+    if cached(path, key)? { return }
+    let file = std.sys.AtomicFile.create(path, 0o600u32)?
+    file.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+pub fn ingest(root: str, source: str, block: u64) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    if !ship_patch.valid_block(block) { fail .InvalidManifest }
+    std.sys.Fs.make_dir_all(root)?
+    let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail .BadFile }
+    let sum = std.crypto.Sha256.new()
+    let pos = 0u64
+    let keys: Vec<str> = []
+    while pos < st.len {
+        let bytes = std.sys.Fs.read_exact_at(fd, pos, std.num.min(block, st.len - pos))?
+        let key = digest(bytes.view_of())
+        put(root, key, bytes.view_of())?
+        keys.push(move key)
+        sum.update(bytes.view_of())
+        pos += bytes.len()
+    }
+    if std.sys.Fs.stat_fd(fd)? != st { fail .BadFile }
+    Manifest { size: st.len, block: block, sha256: std.enc.hex_32(sum.finish()), chunks: move keys }
+}
+
+/// Return each missing or damaged block once. The caller controls transfer and retries.
+pub fn missing(root: str, m: Manifest) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    validate(m)?
+    let result: Vec<str> = []
+    let seen = Set.new<str>()
+    for key in m.chunks {
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        if cached(std.path.join(root, key), key)? { continue }
+        result.push(key.clone())
+    }
+    result
+}
+
+fn verify_stage(path: str, m: Manifest, original: std.sys.Stat, links: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.nlink != links || st.len != m.size || st.file_id().is_none() || st.file_id() != original.file_id() { fail .BadFile }
+    let sum = std.crypto.Sha256.new()
+    let offset = 0u64
+    while offset < m.size {
+        let data = std.sys.Fs.read_exact_at(fd, offset, std.num.min(m.block, m.size - offset))?
+        sum.update(data.view_of())
+        offset += data.len()
+    }
+    if std.enc.hex_32(sum.finish()) != m.sha256 || std.sys.Fs.lstat(path)? != st { fail .BadFile }
+}
+
+/// After publication but before cleanup, the two names are links to one verified inode.
+/// Run only in the private directory under the same exclusive job lock as materialize.
+pub fn recover_publication(m: Manifest, output: str) needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    validate(m)?
+    let stage = "$output.ship-part"
+    let published = std.sys.Fs.lstat(output)?
+    if published.kind != .File || published.nlink != 2u64 { fail .BadFile }
+    verify_stage(stage, m, published, 2u64)?
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(stage))?
+}
+
+/// Authenticate the manifest first. Reserve output and output.ship-part in a private directory.
+pub fn materialize(root: str, m: Manifest, output: str, progress: (u64, u64) -> bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, ContentError } {
+    validate(m)?
+    if std.sys.Fs.exists(output)? { fail .BadFile }
+    let stage = "$output.ship-part"
+    let temp = std.path.OsPath.from_str(stage)
+    let fd = std.sys.Fs.open_mode_os(temp, .CreateNew, 0o600u32)?
+    let original = std.sys.Fs.stat_fd(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    errdefer {
+        if (try std.sys.Fs.lstat(stage)) is .Ok(current) && current.file_id().is_some() && current.file_id() == original.file_id() {
+            let _ = try std.sys.Fs.remove_os(temp)
+        }
+    }
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let pos = 0u64
+        for key in m.chunks {
+            if !progress(pos, m.size) { fail .Cancelled }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, key), m.block)?
+            if bytes.len() != std.num.min(m.block, m.size - pos) || digest(bytes.view_of()) != key { fail .BadChunk }
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            pos += bytes.len()
+        }
+        if !progress(pos, m.size) { fail .Cancelled }
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.close(move fd)?
+    verify_stage(stage, m, original, 1u64)?
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(output))?
+    std.sys.Fs.remove_os(temp) catch { _ => { fail .CleanupPending } }
+}

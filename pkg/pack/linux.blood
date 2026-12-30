@@ -1,0 +1,116 @@
+namespace ship_pack
+
+/// Debian application with a desktop launcher and optional PNG icon.
+@derive(Eq, Show, std.Json)
+pub struct LinuxInstaller {
+    pub binary: str
+    pub package: str
+    pub title: str
+    pub version: str
+    pub architecture: str
+    pub maintainer: str
+    pub icon: str = ""
+}
+
+fn deb_id(s: str, version: bool) -> bool {
+    if s.is_empty() || s.len() > 100u64 { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 { continue }
+        if version && i == 0u64 { return false }
+        if c >= 97u8 && c <= 122u8 { continue }
+        if i == 0u64 || !(c == 43u8 || c == 45u8 || c == 46u8 || (version && c == 126u8)) { return false }
+    }
+    !s.ends_with("-")
+}
+
+fn deb_line(s: str) -> bool {
+    if s.trim().is_empty() || s.len() > 255u64 || s.contains("\\") { return false }
+    for i in 0u64..s.len() {
+        if s.byte(i) < 32u8 || s.byte(i) == 127u8 { return false }
+    }
+    true
+}
+
+// Use the common ar format, not BSD ar's extended names or symbol table.
+fn deb_member(out: std.os.Fd, name: str, src: str) needs { std.sys.Fs } fails { std.sys.IoError, PackError } {
+    let fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = std.sys.Fs.stat_fd(fd)?.len
+    if n > 9999999999u64 { fail pack_err(.Config, "Debian archive member too large") }
+    let header = "$name/"
+    while header.len() < 16u64 { header.push(" ") }
+    header.push("0           0     0     100644  $n")
+    while header.len() < 58u64 { header.push(" ") }
+    header.push("`\n")
+    std.sys.Fs.write_all(out, std.bytes.of_str(header))?
+    let pos = 0u64
+    while pos < n {
+        let bytes = std.sys.Fs.read_exact_at(fd, pos, std.num.min(COPY_CHUNK_BYTES, n - pos))?
+        std.sys.Fs.write_all(out, bytes.view_of())?
+        pos += bytes.len()
+    }
+    if n % 2u64 != 0u64 { std.sys.Fs.write_all(out, std.bytes.of_str("\n"))? }
+}
+
+fn deb_archive(tmp: str) needs { std.sys.Fs } fails { std.sys.IoError, PackError } {
+    let fd = std.sys.Fs.open("$tmp/app.deb", .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("!<arch>\n"))?
+    for name in ["debian-binary", "control.tar.gz", "data.tar.gz"] {
+        deb_member(fd, name, "$tmp/$name")?
+    }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+fn deb_tar(tmp: str, name: str, item: str) needs { std.sys.Process } fails { PackError } {
+    let out = "$tmp/$name.tar.gz"
+    let dir = "$tmp/$name"
+    if std.os.target() is .MacOs {
+        run_tool("/usr/bin/tar", ["--format=ustar", "--no-mac-metadata", "--no-xattrs", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-czf", out, "-C", dir, item.clone()])?
+    } else {
+        run_tool("/usr/bin/tar", ["--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "-czf", out, "-C", dir, item.clone()])?
+    }
+}
+
+pub fn build_linux(c: LinuxInstaller, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let id = c.package
+    if !output.ends_with(".deb") || id.len() < 2u64 || id.len() > 92u64 || !deb_id(id, false) || !deb_id(c.version, true) ||
+        !deb_line(c.title) || !deb_line(c.maintainer) || (c.architecture != "amd64" && c.architecture != "arm64") {
+        fail pack_err(.Config, "invalid Debian metadata, architecture or .deb output")
+    }
+    ensure_absent(output)?
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        let usr = "$tmp/data/usr"
+        let icons = "$usr/share/pixmaps"
+        let apps = "$usr/share/applications"
+        for dir in ["$tmp/control", "$usr/bin", apps.clone(), icons.clone()] {
+            std.sys.Fs.make_dir_all(dir) catch { e => { fail io_err("create $dir", e) } }
+        }
+        let control = "Package: $id\nVersion: ${c.version}\nArchitecture: ${c.architecture}\nMaintainer: ${c.maintainer}\nDescription: ${c.title}\n"
+        let entry = "[Desktop Entry]\nType=Application\nName=${c.title}\nExec=/usr/bin/$id\nTerminal=false\n"
+        if !c.icon.is_empty() {
+            copy_file_no_clobber(c.icon, "$icons/$id.png", 0o644u32)?
+            entry.push("Icon=$id\n")
+        }
+        copy_file_no_clobber(c.binary, "$usr/bin/$id", 0o755u32)?
+        write_file_create_new("$apps/$id.desktop", std.bytes.of_str(entry), 0o644u32)?
+        write_file_create_new("$tmp/debian-binary", std.bytes.of_str("2.0\n"), 0o644u32)?
+        write_file_create_new("$tmp/control/control", std.bytes.of_str(control), 0o644u32)?
+        // Do not let a private build umask make a root-owned payload unreadable.
+        run_tool("/bin/chmod", ["755", usr.clone(), "$usr/bin", "$usr/bin/$id", "$usr/share", apps.clone(), icons.clone()])?
+        run_tool("/bin/chmod", ["644", "$tmp/control/control", "$apps/$id.desktop"])?
+        if !c.icon.is_empty() { run_tool("/bin/chmod", ["644", "$icons/$id.png"])? }
+        deb_tar(tmp, "control", "control")?
+        deb_tar(tmp, "data", "usr")?
+        deb_archive(tmp) catch {
+            std.sys.IoError { kind, path } => { fail pack_err(.Io, "$path: $kind") }
+            e => { fail e }
+        }
+        copy_file_no_clobber("$tmp/app.deb", output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    if cleanup is .Err(e) { fail io_err("remove temporary directory", e) }
+}

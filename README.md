@@ -1,6 +1,6 @@
 # Zrow Ship
 
-Create and apply binary patches with Blood 0.0.28. No ZrowUI checkout, C++ encoder, or network service is required.
+Create and apply binary patches with Blood 0.0.28. The SDK does not depend on ZrowUI or a network service. The macOS CLI links a bundled HDiff encoder on Apple silicon. See [notices](app/ship/THIRD_PARTY.md). The decoder is pure Blood.
 
 ## Patch a file
 
@@ -46,3 +46,8 @@ The synchronous `ship_install.apply` has no UI. Use `apply_with` for progress an
 ## Installers and channels
 
 Build an unsigned macOS installer with `zroship pack macos examples/installer.json -o Demo.pkg`. Supply an existing application and artwork. Blood hosts call `ship_pack.build_macos` directly. The separate `ship_release` package builds app bundles, assets, DMGs, full archives, component releases, and channel metadata. See the [release skill](skills/zroship-release/SKILL.md) and [release configuration](examples/release.json). Local artifacts are not notarized or published automatically.
+
+
+Use `zroship pack linux examples/linux.json -o Demo.deb` for a single executable and desktop icon. Build a Windows setup program with `zroship pack windows examples/windows.json -o Setup.exe` using NSIS 3. These are distinct from a portable Windows bundle.
+
+For shared game assets see the [content cache skill](skills/zroship-content/SKILL.md). For signed metadata, protected state, activation and rollback see the [update skill](skills/zroship-update/SKILL.md). The signed-envelope API is separate from the unsigned release channel. The host must supply trusted roots, verify downloads, and retain its own rollback policy.

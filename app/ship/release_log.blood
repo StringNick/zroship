@@ -2,13 +2,13 @@ namespace zroship
 
 // The packer can be blocked in notarytool or computing a delta. Keep the timer
 // independent, and join the reporter before printing either JSON or an error.
-fn release_with_log(cfg: ship_release.PackConfig, opts: ship_release.ReleaseOptions, verbose: bool) -> ship_release.ReleaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ship_release.PackError } {
+fn release_with_log(cfg: ship_release.PackConfig, opts: ship_release.ReleaseOptions, verbose: bool) -> ship_release.ReleaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, HDiffC } fails { ship_release.PackError } {
     let events: std.sync.Channel<ship_release.ReleaseProgress> = std.sync.Channel.unbounded()
     defer events.release()
     let start = std.sys.Clock.now()
     let (result, since) = scope {
         let log = fork { write_release_log(events, start, verbose) }
-        let outcome = try ship_release.run_release_with_progress(cfg, opts, |move event| { let _ = events.send(move event) })
+        let outcome = try ship_release.run_release_with_hdiff(cfg, opts, |move event| { let _ = events.send(move event) }) { a, b, cap => cli_hdiff(a, b, cap) }
         events.close()
         (move outcome, log.join_ok())
     }

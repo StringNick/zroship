@@ -1,0 +1,61 @@
+namespace ship_install
+
+/// Persist this intent before activation. Both hashes must be from trusted metadata.
+/// The host serializes changes to both paths in a private directory.
+pub struct Activation {
+    pub active: str
+    pub staged: str
+    pub previous: [u8; 32]
+    pub next: [u8; 32]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layout { Previous, Next }
+
+fn file_digest(path: str) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if before.nlink != 1u64 || before.kind != .File { fail .InvalidStage }
+    let hash = hash_range(fd, before.len, ship_patch.DEFAULT_BLOCK, .Verifying, |_| true)?
+    if std.sys.Fs.lstat(path)? != before { fail .InvalidStage }
+    hash
+}
+
+/// A restart before or after the atomic exchange can recover the current layout.
+pub fn layout(a: Activation) -> Layout needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    if a.active == a.staged || ship_patch.bytes_eq_32(a.previous, a.next) { fail .InvalidStage }
+    let active = file_digest(a.active)?
+    let staged = file_digest(a.staged)?
+    if ship_patch.bytes_eq_32(active, a.previous) && ship_patch.bytes_eq_32(staged, a.next) { return .Previous }
+    if ship_patch.bytes_eq_32(active, a.next) && ship_patch.bytes_eq_32(staged, a.previous) { return .Next }
+    fail .WrongTarget
+}
+
+/// Retain the displaced file for rollback. Never emulate exchange with sequential renames.
+pub fn activate(a: Activation, desired: Layout) needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    if layout(a)? == desired { return }
+    std.sys.Fs.exchange(a.active, a.staged)?
+}
+
+test "activation can be retried after a restart and rollback rejects a damaged backup" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("swap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = Activation { active: "${dir.path()}/active", staged: "${dir.path()}/candidate",
+            previous: std.crypto.sha256(std.bytes.of_str("v1")), next: std.crypto.sha256(std.bytes.of_str("v2")) }
+        std.sys.write_text(a.active, "v1")?
+        std.sys.write_text(a.staged, "v2")?
+        activate(a, .Next)?
+        assert layout(a)? == .Next
+        activate(a, .Next)?
+        assert std.sys.Fs.read_text(a.active)? == "v2"
+        activate(a, .Previous)?
+        assert std.sys.Fs.read_text(a.active)? == "v1"
+        activate(a, .Next)?
+        std.sys.write_text(a.staged, "bad")?
+        let denied: Option<()> = try activate(a, .Previous)
+        assert denied.is_none() && std.sys.Fs.read_text(a.active)? == "v2"
+    }
+}

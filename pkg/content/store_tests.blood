@@ -1,0 +1,40 @@
+namespace ship_content
+
+test "a repair requests only a damaged shared chunk and publishing verifies the whole file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("depot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let client = "$base/player"
+        let bytes = std.Vec.zeroed_u8(131073u64)
+        bytes[131072u64] = 42u8
+        std.sys.Fs.write("$base/source", bytes)?
+        let m = ingest("$base/store", "$base/source", 65536u64)?
+        assert m.chunks.len() == 3u64 && missing(client, m)?.len() == 2u64
+        std.sys.Fs.make_dir_all(client)?
+        for k in missing(client, m)? {
+            put(client, k, std.sys.Fs.read("$base/store/$k")?.view_of())?
+        }
+        assert missing(client, m)?.is_empty()
+        let key = m.chunks[0]
+        std.sys.write_text("$client/$key", "corrupt")?
+        assert missing(client, m)?.len() == 1u64
+        let output = "$base/installed"
+        let broken: Option<()> = try materialize(client, m, output, |_, _| true)
+        assert broken.is_none() && !std.sys.Fs.exists(output)?
+        put(client, key, bytes[0u64..65536u64])?
+        let cancel: Option<()> = try materialize(client, m, output, |pos, _| pos == 0u64)
+        assert cancel.is_none() && !std.sys.Fs.exists(output)?
+        let altered = m.clone()
+        altered.sha256 = key.clone()
+        let rejected: Option<()> = try materialize(client, altered, output, |_, _| true)
+        assert rejected.is_none() && !std.sys.Fs.exists(output)?
+        materialize(client, m, output, |_, _| true)?
+        assert std.sys.Fs.read(output)? == bytes
+        std.sys.Fs.link_os(std.path.OsPath.from_str(output), std.path.OsPath.from_str("$output.ship-part"))?
+        recover_publication(m, output)?
+        assert std.sys.Fs.lstat(output)?.nlink == 1u64
+        let again: Option<()> = try materialize(client, m, output, |_, _| true)
+        assert again.is_none() && std.sys.Fs.read(output)? == bytes
+    }
+}

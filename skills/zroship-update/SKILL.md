@@ -10,3 +10,11 @@ Run `ship_install.apply_with` on a worker. Set `expected_target` from trusted me
 Other hosts can spawn `zroship stream apply OLD PATCH -o NEW --resume STAGE --events` and parse one JSON object per stdout line. Only successful process exit means completion. An event named `publish` is not success. If cleanup fails after linking, `PublishedCleanupPending` means the target already exists. Do not write to the remaining staging name.
 
 The caller owns download, signature policy, lifecycle and activation. On a store-managed mobile app, patch permitted data assets only. Preserve the previous version until the new one starts successfully.
+
+## Trust and activation
+
+Build the request for `ship_client.verify_bundle_json` locally. Pin roots in the app. Supply a trusted clock, app, channel, target, installed build and the previous saved state. Only the envelopes and descriptor come from the server. Follow the returned disposition, persist `proposedState` in protected storage and check the selected artifact size and SHA-256 before decoding it. See `pkg/client/policy_verify_tests.blood` for rotation, revocation and replay cases. The separate unsigned `selection_from_descriptor` route and `ship_release` channel JSON do not authenticate a publisher. The signed-envelope verifier does not make `zroship release` a metadata signer.
+
+For data files, persist a `ship_install.Activation` intent with active/staged paths and the trusted previous/next SHA-256 hashes. Keep the directory private and serialize updates. Call `activate(intent, .Next)` on filesystems with atomic exchange. On restart use `layout(intent)` to distinguish the two states. A failed health check can request `activate(intent, .Previous)`; both directions are idempotent. Never use it to bypass platform app signatures or anti-downgrade policy.
+
+Recovery covers process interruption, not sudden power loss. The host must flush the affected parent directories before clearing its persisted intent if it requires power-loss durability.
