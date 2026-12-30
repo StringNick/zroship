@@ -7,6 +7,13 @@ blood lint
 blood test --engine native
 blood build app/ship --dev -o target/zroship
 sh tests/install.sh
+python3 tests/doctor.py target/zroship
+if command -v minisign >/dev/null 2>&1; then
+  python3 tests/sign_cli.py
+  python3 tests/self_update.py target/zroship
+else
+  echo 'skip: signed CLI self-update tests require minisign'
+fi
 blood build pkg/abi --dev --emit staticlib --emit-header target/ship_raw.h -o target/libship.a
 cmp include/ship_raw.h target/ship_raw.h
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi.c target/libship.a -o target/abi-test

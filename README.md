@@ -35,6 +35,18 @@ The [installer](install.sh) picks the archive for the current host, checks SHA-2
 
 No Windows SDK is required for development on macOS or Linux. Install packaging tools only for the formats you produce. The basic patch commands require none of them.
 
+### Check this installation (source builds after v0.2.0)
+
+```sh
+zroship doctor             # host and tool paths, without running the tools
+zroship doctor --json      # the same report for scripts
+zroship --check-update     # check the latest stable GitHub tag, without installing
+zroship --update           # install a newer signed release
+zroship --update 1.2.3     # example: request an exact signed version, even an older one
+```
+
+**The v0.2.0 downloads above predate these commands and have no signed CLI manifests.** For in-place updates, first pin the publisher's independently verified minisign public key at `~/.config/zroship/cli.pub`. The CLI never fetches a key or falls back to unsigned checksums. See [CLI updates](docs/cli-updates.md) for requirements, rollback and publishing.
+
 ## Try a patch
 
 Start in an empty directory. `cmp` exits silently when the reconstructed file matches the new one.

@@ -1,0 +1,49 @@
+namespace zroship
+
+/// Inspect the host without executing any of the discovered programs.
+fn run_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 2u64 && (args[1] == "--help" || args[1] == "-h") {
+        return print_out("zroship doctor [--json]\nCheck host tools without running them.\n")
+    }
+    if args.len() > 2u64 || (args.len() == 2u64 && args[1] != "--json") {
+        print_err("usage: zroship doctor [--json]")
+        return 2u8
+    }
+    let target = (try cli_target()).ok() ?? "unsupported"
+    let text = "zroship $CLI_VERSION ($target)\nOptional tools by task:\n"
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("version", CLI_VERSION)
+    w.field_str("target", target)
+    w.key("tools")
+    w.begin_array()
+    for item in [
+        ("curl", "CLI updates and HTTP downloads"),
+        ("/usr/bin/tar", "CLI updates and Debian packages"),
+        ("blood", "source builds"),
+        ("minisign", "metadata signing"),
+        ("appimagetool", "AppImage"),
+        ("rpmbuild", "RPM"),
+        ("makensis", "NSIS"),
+        ("wixl", "MSI"),
+        ("makeappx", "MSIX"),
+        ("hdiutil", "macOS disk images"),
+        ("/usr/bin/codesign", "macOS signing"),
+        ("/usr/bin/pkgbuild", "macOS component packages"),
+        ("/usr/bin/productbuild", "macOS product packages")
+    ] {
+        let path = std.sys.which(item.0, .BinaryOnly) ?? ""
+        let status = if path.is_empty() { "not found" } else { path.clone() }
+        text.push("  ${item.0}: $status (${item.1})\n")
+        w.begin_object()
+        w.field_str("name", item.0)
+        w.field_str("task", item.1)
+        w.field_bool("available", !path.is_empty())
+        w.field_str("path", path)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    if args.len() == 2u64 { return print_out("${w.finish()}\n") }
+    print_out(text)
+}

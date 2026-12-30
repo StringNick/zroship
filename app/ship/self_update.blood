@@ -1,0 +1,245 @@
+namespace zroship
+
+const CLI_RELEASES: str = "https://github.com/StringNick/zroship/releases"
+const ARCHIVE_LIMIT: u64 = 67108864u64
+const BINARY_LIMIT: u64 = 134217728u64
+
+struct CliFailure { message: str }
+struct CliArtifact {
+    size: u64
+    digest: [u8; 32]
+    binary_size: u64
+    binary_digest: [u8; 32]
+}
+
+fn cli_fail(message: str) -> CliFailure { CliFailure { message: message.clone() } }
+
+fn cli_version_parts(version: str) -> Option<[u64; 3]> {
+    if version.is_empty() || version.len() > 32u64 { return .None }
+    let parts = version.split(".")
+    if parts.len() != 3u64 { return .None }
+    let out: [u64; 3] = [0u64; 3]
+    for i in 0u64..3u64 {
+        let number = (try std.num.parse_u64(parts[i])).ok()?
+        if "$number" != parts[i] { return .None }
+        out[i] = number
+    }
+    .Some(out)
+}
+
+fn cli_newer(candidate: str, current: str) -> bool {
+    let .Some(next) = cli_version_parts(candidate) else { return false }
+    let .Some(old) = cli_version_parts(current) else { return false }
+    for i in 0u64..3u64 {
+        if next[i] != old[i] { return next[i] > old[i] }
+    }
+    false
+}
+
+fn cli_target() -> str fails { CliFailure } {
+    if std.os.host_arch_raw() is .Some(.Aarch64) {
+        if std.os.target() is .MacOs { return "macos-arm64" }
+        if std.os.linux() { return "linux-arm64" }
+    }
+    if std.os.linux() && std.os.host_arch_raw() is .Some(.X86_64) { return "linux-x86_64" }
+    fail cli_fail("unsupported CLI update platform")
+}
+
+fn cli_curl(url: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for a in ["-q", "--fail", "--silent", "--location", "--max-redirs", "5", "--proto", "=https",
+              "--proto-redir", "=https", "--connect-timeout", "8", "--max-time", "90",
+              "--retry", "2", "--url", url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.timeout_ns = 180000000000u64
+    cmd
+}
+
+// The redirect is a discovery hint, never an authority for a payload or download URL.
+fn latest_cli_version() -> str needs { std.sys.Process } fails { CliFailure } {
+    let cmd = cli_curl("$CLI_RELEASES/latest")
+    for a in ["--head", "--output", "/dev/null", "--write-out", "%{url_effective}"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 30000000000u64
+    let out = std.sys.Process.run(cmd) catch { _ => { fail cli_fail("cannot check GitHub releases; check curl and network access") } }
+    let prefix = "$CLI_RELEASES/tag/v"
+    if !out.stdout.starts_with(prefix) { fail cli_fail("unexpected GitHub release location") }
+    let version = out.stdout[prefix.len()..out.stdout.len()].clone()
+    if cli_version_parts(version).is_none() { fail cli_fail("invalid stable release version") }
+    version
+}
+
+fn cli_fetch(url: str, dest: str, limit: u64) needs { std.sys.Process } fails { CliFailure } {
+    let cmd = cli_curl(url)
+    for a in ["--max-filesize", "$limit", "--output", dest.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd) catch { _ => { fail cli_fail("cannot download $url; check curl and signed release assets") } }
+}
+
+fn cli_key() -> ship_client.TrustedKey needs { std.sys.Env, std.sys.Fs } fails { CliFailure } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if !home.starts_with("/") { fail cli_fail("an absolute HOME is required") }
+    let path = "$home/.config/zroship/cli.pub"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4096u64) catch {
+        _ => { fail cli_fail("pin the trusted minisign public key in $path before updating") }
+    }
+    let text = raw.to_str() catch { _ => { fail cli_fail("invalid update public key") } }
+    let lines = text.trim().split("\n")
+    if lines.len() != 1u64 && !(lines.len() == 2u64 && lines[0].starts_with("untrusted comment: ")) {
+        fail cli_fail("expected one minisign public key")
+    }
+    ship_client.trusted_key_from_base64(lines[lines.len()-1u64].trim()) catch { _ => { fail cli_fail("invalid minisign public key") } }
+}
+
+fn cli_manifest(text: str, key: ship_client.TrustedKey, version: str, target: str) -> CliArtifact fails { CliFailure } {
+    let data = ship_client.verify_envelope(text, .Manifest, key) catch { _ => { fail cli_fail("invalid CLI update signature") } }
+    let artifact: Option<CliArtifact> = try {
+        let cursor = ship_client.json_open_root_object(data.view_of())?
+        let seen: Vec<str> = []
+        let size = 0u64
+        let binary_size = 0u64
+        let sha = ""
+        let binary_sha = ""
+        let valid = true
+        loop {
+            let .Some(pair) = ship_client.json_next_field_decoded(mut cursor, mut seen)? else { break }
+            match pair.0 {
+                "type" => { valid = valid && ship_client.json_expect_str(pair.1)? == "zroship-cli/1" }
+                "version" => { valid = valid && ship_client.json_expect_str(pair.1)? == version }
+                "target" => { valid = valid && ship_client.json_expect_str(pair.1)? == target }
+                "size" => { size = ship_client.json_expect_u64(pair.1)? }
+                "binary_size" => { binary_size = ship_client.json_expect_u64(pair.1)? }
+                "sha256" => { sha = ship_client.json_expect_str(pair.1)? }
+                "binary_sha256" => { binary_sha = ship_client.json_expect_str(pair.1)? }
+                _ => { valid = false }
+            }
+        }
+        ship_client.json_require_end(data.view_of(), cursor)?
+        if !valid || seen.len() != 7u64 || size == 0u64 || size > ARCHIVE_LIMIT ||
+            binary_size == 0u64 || binary_size > BINARY_LIMIT { fail cli_fail("invalid CLI version, host or size") }
+        CliArtifact { size, binary_size, digest: ship_client.parse_digest_hex(sha)?,
+            binary_digest: ship_client.parse_digest_hex(binary_sha)? }
+    }
+    let .Some(info) = artifact else { fail cli_fail("invalid signed CLI manifest for $target v$version") }
+    info
+}
+
+fn cli_probe(program: str, version: str) -> ship_install.HealthCheck {
+    ship_install.HealthCheck { program: program.clone(), args: ["--version"],
+        timeout_ms: 10000u64, expected_stdout: .Some("zroship $version") }
+}
+
+fn cli_digest(path: str, limit: u64) -> ([u8; 32], u64) needs { std.sys.Fs } fails { CliFailure, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || st.nlink != 1u64 || st.len == 0u64 || st.len > limit { fail cli_fail("unsafe file or size: $path") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    if st != std.sys.Fs.lstat(path)? { fail cli_fail("file changed while verifying: $path") }
+    (std.crypto.sha256(data.view_of()), st.len)
+}
+
+fn stage_cli(dir: str, version: str, target: str, key: ship_client.TrustedKey) -> CliArtifact
+    needs { std.sys.Fs, std.sys.Process } fails { CliFailure, std.sys.IoError } {
+    let url = "$CLI_RELEASES/download/v$version/zroship-$target.tar.gz"
+    let archive = "$dir/archive.tar.gz"
+    let meta = "$dir/manifest"
+    let staged = "$dir/zroship"
+    cli_fetch("$url.signed.json", meta, ship_client.MAX_ENVELOPE_BYTES)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(meta, ship_client.MAX_ENVELOPE_BYTES)?
+    let text = raw.to_str() catch { _ => { fail cli_fail("invalid CLI metadata") } }
+    let info = cli_manifest(text, key, version, target)?
+    cli_fetch(url, archive, info.size)?
+    let (sha, len) = cli_digest(archive, info.size)?
+    if info.size != len || !ship_patch.bytes_eq_32(info.digest, sha) { fail cli_fail("archive SHA-256 or size mismatch") }
+    // Do not extract arbitrary paths, modes or links from the archive.
+    let cmd = std.sys.command("/usr/bin/tar")
+    for arg in ["-xOzf", archive.clone(), "zroship"] { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.stdout = .File { path: staged.clone() }
+    cmd.timeout_ns = 30000000000u64
+    let _ = std.sys.Process.run(cmd) catch { _ => { fail cli_fail("cannot extract the CLI with tar") } }
+    let (binary_sha, binary_len) = cli_digest(staged, info.binary_size)?
+    if info.binary_size != binary_len || !ship_patch.bytes_eq_32(info.binary_digest, binary_sha) {
+        fail cli_fail("CLI binary SHA-256 or size mismatch")
+    }
+    {
+        let fd = std.sys.Fs.open(staged, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755u32)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if !cli_probe(staged, version).passes() { fail cli_fail("candidate failed its version check") }
+    info
+}
+
+fn install_cli_version(version: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+    fails { CliFailure, std.sys.IoError } {
+    let target = cli_target()?
+    let key = cli_key()?
+    let path: Option<str> = try std.os.self_path()
+    let .Some(active) = path else { fail cli_fail("cannot locate the running CLI") }
+    if !active.starts_with("/") || !active.ends_with("/zroship") { fail cli_fail("expected a standalone executable named zroship") }
+    let parent = std.path.parent(active) catch { _ => { fail cli_fail("invalid CLI directory") } }
+    if (std.sys.Fs.lstat(parent)?.mode & 0o022u16) != 0u16 { fail cli_fail("use a private install directory without group or public write access") }
+    let dir = "$active.update"
+    std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { _ => { fail cli_fail("cannot reserve $dir; check permissions or a previous update") } }
+    let cleanup = true
+    defer { if cleanup { let _ = try std.sys.Fs.remove_tree(dir) } }
+    let before = std.sys.Fs.lstat(active)?
+    if (before.mode & 0o6022u16) != 0u16 { fail cli_fail("refusing to update a shared or privileged executable") }
+    let (previous, _) = cli_digest(active, BINARY_LIMIT)?
+    let info = stage_cli(dir, version, target, key)?
+    if before != std.sys.Fs.lstat(active)? { fail cli_fail("installed CLI changed during the download") }
+    if ship_patch.bytes_eq_32(previous, info.binary_digest) { fail cli_fail("identical executable for a different version") }
+    let a = ship_install.Activation { active: active.clone(), staged: "$dir/zroship", previous, next: info.binary_digest }
+    // Keep the displaced executable on disk if we cannot confirm either state.
+    cleanup = false
+    let outcome = ship_install.activate_checked(a, cli_probe(active, version)) catch {
+        _ => {
+            // Pre-exchange failures need no recovery if the original file is still in place.
+            let original: Option<bool> = try {
+                let (digest, _) = cli_digest(active, BINARY_LIMIT)?
+                ship_patch.bytes_eq_32(digest, previous) && std.sys.Fs.lstat(active)? == before
+            }
+            if original is .Some(true) {
+                cleanup = true
+                fail cli_fail("cannot activate candidate; installed CLI unchanged. Check candidate integrity and filesystem support for atomic exchange")
+            }
+            fail cli_fail("cannot confirm activation or rollback; inspect $dir")
+        }
+    }
+    cleanup = true
+    if outcome is .RolledBack {
+        fail cli_fail("installed CLI failed its health check; previous version restored")
+    }
+}
+
+fn run_cli_update(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let check = args[0] == "--check-update"
+    if args.len() == 2u64 && (args[1] == "--help" || args[1] == "-h") { return print_out(UPDATE_HELP) }
+    if args.len() > 2u64 || (check && args.len() != 1u64) { print_err(UPDATE_HELP); return 2u8 }
+    let explicit = args.len() == 2u64
+    let version = if explicit {
+        let v = if args[1].starts_with("v") { args[1][1u64..args[1].len()].clone() } else { args[1].clone() }
+        if cli_version_parts(v).is_none() { print_err("zroship: expected a stable version like 1.2.3"); return 2u8 }
+        v
+    } else {
+        latest_cli_version() catch { e => { print_err("zroship: ${e.message}"); return 1u8 } }
+    }
+    if version == CLI_VERSION || (!explicit && !cli_newer(version, CLI_VERSION)) {
+        return print_out("zroship $CLI_VERSION is up to date.\n")
+    }
+    if check { return print_out("zroship $CLI_VERSION: $version available. Run zroship --update.\n") }
+    install_cli_version(version) catch {
+        CliFailure { message } => { print_err("zroship: $message"); return 1u8 }
+        std.sys.IoError { kind, path } => { print_err("zroship: $path: $kind"); return 1u8 }
+    }
+    print_out("Updated zroship $CLI_VERSION to $version.\n")
+}
+
+test "stable versions compare numerically and never accept paths or qualifiers" {
+    assert cli_newer("0.10.0", "0.9.9")
+    assert !cli_newer("0.2.0", "0.2.0")
+    assert !cli_newer("0.9.9", "1.0.0")
+    for bad in ["", "latest", "1.2", "1.2.3.4", "01.2.3", "1.2.3-rc1", "../1.2.3", "+1.2.3"] {
+        assert cli_version_parts(bad).is_none()
+    }
+}

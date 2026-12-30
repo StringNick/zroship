@@ -15,6 +15,13 @@ for pkg in pkg/*/package.blood; do
 done
 out=target/release-v$version/$host
 name=zroship-$host.tar.gz
+check_unsigned() {
+  if [ -e "$out/$name.signed.json" ] || [ -L "$out/$name.signed.json" ]; then
+    echo "Refusing to replace a signed archive: $out/$name" >&2
+    exit 1
+  fi
+}
+check_unsigned
 mkdir -p "$out"
 stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -48,5 +55,6 @@ COPYFILE_DISABLE=1 tar -czf "$stage/$name" -C "$stage" zroship THIRD-PARTY-NOTIC
 if [ "$host" = macos-arm64 ]; then python3 tests/release_log.py "$stage/check/zroship"; fi
 ZROSHIP_BIN_DIR="$PWD/$stage/bin" sh install.sh --archive "$stage/$name"
 cmp "$stage/bin/zroship" "$stage/zroship"
+check_unsigned
 mv "$stage/$name" "$stage/$name.sha256" "$stage/zroship" "$out/"
 echo "Verified $out/$name and $name.sha256"
