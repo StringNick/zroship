@@ -1,6 +1,6 @@
 # From an iOS app to TestFlight
 
-Use a source build of Zroship after v0.2.0 on macOS. The published v0.2.0 CLI does not contain the mobile commands. Install Xcode, select the intended developer directory and run:
+Use Zroship v0.3.0 or newer on macOS. Earlier v0.2.0 releases do not contain the mobile commands. Install Xcode, select the intended developer directory and run:
 
 ```sh
 zroship doctor ios --json

@@ -1,6 +1,6 @@
 # Android releases: APK and Google Play
 
-Use a source build of Zroship after v0.2.0. Choose **APK** for direct installation. Choose **AAB** for Google Play. An AAB cannot be installed with `adb install`. Google Play generates device-specific APKs from it.
+Use Zroship v0.3.0 or newer. Choose **APK** for direct installation. Choose **AAB** for Google Play. An AAB cannot be installed with `adb install`. Google Play generates device-specific APKs from it.
 
 ## 1. Prepare the host
 

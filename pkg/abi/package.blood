@@ -1,6 +1,6 @@
 Package {
     name: "ship_abi"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [Dep { name: "ship_patch" }]
     ffi: Ffi { symbols: ["ship_patch_size", "ship_patch_apply"] }
 }

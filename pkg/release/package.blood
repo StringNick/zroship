@@ -1,6 +1,6 @@
 Package {
     name: "ship_release"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "ship_patch" },
         Dep { name: "ship_encode" },

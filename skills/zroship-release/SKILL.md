@@ -3,11 +3,11 @@ name: zroship-release
 description: Package desktop apps, check signed updates, prepare TestFlight IPAs, sign Android APKs and AABs, and stage Play internal releases.
 ---
 
-Use `zroship --version` to check for 0.2.0. From a trusted checkout use `sh install.sh --release v0.2.0`, or `sh install.sh` to build from source with Blood 0.0.28. Add `~/.local/bin` to PATH.
+Use `zroship --version` to check for 0.3.0. From a trusted checkout use `sh install.sh --release v0.3.0`, or `sh install.sh` to build from source with Blood 0.0.28. Add `~/.local/bin` to PATH.
 
 ## Mobile release jobs
 
-Use a source build after v0.2.0. Check `zroship doctor ios --json` or `zroship doctor android --json` and the platform help before building. Use `docs/testflight.md` for device profiles, `.ipa` and App Store Connect, or `docs/android-release.md` for APKs, `.aab` and Play internal testing. The manifest describes compiled inputs. Never embed credentials or compiler commands in it. Use a fresh output directory. Compile untrusted sources in a separate job without signing or upload credentials.
+Use Zroship v0.3.0 or newer. Check `zroship doctor ios --json` or `zroship doctor android --json` and the platform help before building. Use `docs/testflight.md` for device profiles, `.ipa` and App Store Connect, or `docs/android-release.md` for APKs, `.aab` and Play internal testing. The manifest describes compiled inputs. Never embed credentials or compiler commands in it. Use a fresh output directory. Compile untrusted sources in a separate job without signing or upload credentials.
 
 Run `zroship release ios --channel testflight --file Notes.ipa --dry-run` or `zroship release android --channel internal --file Notes.aab --package com.example.notes --dry-run`. Neither verifies a store signature. Check actual package contents, version, signature and app identity independently. Only replace `--dry-run` with `--upload` on explicit authorization. Report submission separately from processing, tester availability and store review. Do not retry an uncertain submission without checking the store.
 

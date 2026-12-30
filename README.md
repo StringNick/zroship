@@ -22,10 +22,10 @@
 
 ## Install
 
-**macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+)** · Install the [v0.2.0 CLI](https://github.com/StringNick/zroship/releases/tag/v0.2.0) without Blood, Node.js or `sudo`:
+**macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+)** · Install the [v0.3.0 CLI](https://github.com/StringNick/zroship/releases/tag/v0.3.0) without Blood, Node.js or `sudo`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.2.0/install.sh | sh -s -- --release v0.2.0
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.0/install.sh | sh -s -- --release v0.3.0
 export PATH="$HOME/.local/bin:$PATH"
 zroship --version
 ```
@@ -37,7 +37,7 @@ The [installer](install.sh) picks the archive for the current host, checks SHA-2
 
 No Windows SDK is required for development on macOS or Linux. Install packaging tools only for the formats you produce. The basic patch commands require none of them.
 
-### Check this installation (source builds after v0.2.0)
+### Check this installation
 
 ```sh
 zroship doctor             # host and tool paths, without running the tools
@@ -47,9 +47,9 @@ zroship --update           # install a newer signed release
 zroship --update 1.2.3     # example: request an exact signed version, even an older one
 ```
 
-**The v0.2.0 downloads above predate these commands and have no signed CLI manifests.** For in-place updates, first pin the publisher's independently verified minisign public key at `~/.config/zroship/cli.pub`. The CLI never fetches a key or falls back to unsigned checksums. See [CLI updates](docs/cli-updates.md) for requirements, rollback and publishing.
+**In-place CLI updates require a signed `.signed.json` manifest.** Pin the publisher's independently verified minisign public key at `~/.config/zroship/cli.pub`. The CLI never fetches a key or falls back to unsigned checksums. See [CLI updates](docs/cli-updates.md) for requirements, rollback and publishing.
 
-## Mobile builds (source builds after v0.2.0)
+## Mobile builds
 
 Use [iOS and TestFlight](docs/testflight.md) for a simulator app, device signing, IPA and App Store Connect upload. Use [Android releases](docs/android-release.md) for sideloadable APKs, signed app bundles and Google Play internal testing.
 

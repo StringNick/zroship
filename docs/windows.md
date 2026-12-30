@@ -26,7 +26,7 @@ These builders package a single executable. They do not bundle runtimes or sign 
 
 NSIS creates a per-user setup and a Start menu shortcut. MSI installs a per-user x64 payload under LocalAppData. Generate a **new** upgrade GUID per product, keep it constant for future versions, and use a three-part MSI version. The example GUID is not suitable for your own product. The MSIX publisher must exactly match your signing certificate's subject; use a four-part version and sign the resulting package before deployment. The default MSIX manifest targets x64 Windows desktop apps and requests `runFullTrust`.
 
-The 0.2.0 CLI archives are for macOS and Linux build hosts, not native Windows executables. NSIS and MSI can be cross-built. MakeAppx must be on PATH in the packaging environment. Validate install and upgrade in a disposable Windows VM before distributing anything.
+The 0.3.0 CLI archives are for macOS and Linux build hosts, not native Windows executables. NSIS and MSI can be cross-built. MakeAppx must be on PATH in the packaging environment. Validate install and upgrade in a disposable Windows VM before distributing anything.
 
 ## Test on a Windows host
 

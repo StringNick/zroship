@@ -1,6 +1,6 @@
 # Updating the Zroship executable
 
-These commands are in the source tree after v0.2.0. They update the standalone `zroship` executable, not your app, its SDK dependency or the [app update channel](updater.md). The original v0.2.0 archives do not include these commands and are not signed update targets.
+These commands require Zroship v0.3.0 or newer. They update the standalone `zroship` executable, not your app, its SDK dependency or the [app update channel](updater.md). Earlier v0.2.0 archives do not include these commands and are not signed update targets.
 
 Run `zroship doctor` or `zroship doctor --json` to check tool paths locally. Missing optional tools are informational. The JSON object has `version`, `target` and a `tools` array. Each entry has `name`, `task`, `available` and `path` (empty if missing). No tool is launched.
 
