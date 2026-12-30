@@ -1,15 +1,229 @@
 namespace zroship
 
+fn doctor_trim_slashes(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    trimmed
+}
+
+fn doctor_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if !std.path.is_abs_in(std.path.host_flavor(), path) { return false }
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return false } }
+    let st = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => { return false } }
+    st.kind == .Dir
+}
+
+fn doctor_env_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return "" }
+    let trimmed = doctor_trim_slashes(raw)
+    if doctor_is_dir(trimmed) { trimmed } else { "" }
+}
+
+fn doctor_parse_ver(name: str) -> Option<Vec<u64>> {
+    if name.is_empty() { return .None }
+    let parts: Vec<u64> = []
+    for seg in name.split(".") {
+        let raw = std.bytes.of_str(seg)
+        if raw.is_empty() { return .None }
+        for i in 0u64..raw.len() {
+            if raw[i] < 48u8 || raw[i] > 57u8 { return .None }
+        }
+        let n = std.num.parse_u64(seg) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow => { return .None }
+        }
+        parts.push(n)
+    }
+    .Some(move parts)
+}
+
+fn doctor_cmp_ver(a: [u64], b: [u64]) -> Ordering {
+    let n = std.num.max(a.len(), b.len())
+    for i in 0u64..n {
+        let av = if i < a.len() { a[i] } else { 0u64 }
+        let bv = if i < b.len() { b[i] } else { 0u64 }
+        if av < bv { return .Less }
+        if av > bv { return .Greater }
+    }
+    .Equal
+}
+
+fn doctor_build_tools_dirs(sdk_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if sdk_dir.is_empty() { return move dirs }
+    let bt_root = std.path.join(sdk_dir, "build-tools")
+    let entries = std.sys.Fs.list(bt_root) catch { std.sys.IoError { .. } => { return move dirs } }
+    let names: Vec<str> = []
+    for e in entries {
+        if doctor_parse_ver(e.name) is .None { continue }
+        let full = std.path.join(bt_root, e.name)
+        if !doctor_is_dir(full) { continue }
+        names.push(e.name.clone())
+    }
+    // Sort version directories descending so newest build-tools are checked first.
+    let i = 0u64
+    while i < names.len() {
+        let best = i
+        let best_parts = doctor_parse_ver(names[i]) ?? []
+        let j = i + 1u64
+        while j < names.len() {
+            let cand_parts = doctor_parse_ver(names[j]) ?? []
+            if doctor_cmp_ver(cand_parts.view_of(), best_parts.view_of()) == .Greater {
+                best = j
+                best_parts = move cand_parts
+            }
+            j += 1u64
+        }
+        if best != i {
+            let tmp = names[i].clone()
+            names[i] = names[best].clone()
+            names[best] = tmp
+        }
+        dirs.push(std.path.join(bt_root, names[i]))
+        i += 1u64
+    }
+    move dirs
+}
+
+fn doctor_push_tool(mut text: str, mut w: std.json.Writer, name: str, task: str, path: str) {
+    let status = if path.is_empty() { "not found" } else { path.clone() }
+    text.push("  $name: $status ($task)\n")
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("task", task)
+    w.field_bool("available", !path.is_empty())
+    w.field_str("path", path)
+    w.end_object()
+}
+
+fn doctor_first_exec(candidates: [str], fallback_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for cand in candidates {
+        if std.sys.which(cand, .BinaryOnly) is .Some(found) {
+            return found
+        }
+    }
+    std.sys.which(fallback_name, .BinaryOnly) ?? ""
+}
+
+fn doctor_ios(target: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let text = "zroship $CLI_VERSION ($target)\niOS tools by task:\n"
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("version", CLI_VERSION)
+    w.field_str("target", target)
+    w.field_str("platform", "ios")
+    w.key("tools")
+    w.begin_array()
+    for item in [
+        ("xcrun", "iOS simulator, device launch, and Apple SDK tools"),
+        ("xcodebuild", "Xcode builds and archives"),
+        ("codesign", "iOS code signing"),
+        ("ditto", "iOS bundle copying and archive creation"),
+        ("plutil", "Info.plist and entitlements validation"),
+        ("security", "Keychain and signing identity lookup")
+    ] {
+        let path = std.sys.which(item.0, .BinaryOnly) ?? ""
+        doctor_push_tool(mut text, mut w, item.0, item.1, path)
+    }
+    w.end_array()
+    w.end_object()
+    if as_json { return print_out("${w.finish()}\n") }
+    print_out(text)
+}
+
+fn doctor_android(target: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let sdk_env = ""
+    let sdk_dir = doctor_env_dir("ANDROID_HOME")
+    if !sdk_dir.is_empty() {
+        sdk_env = "ANDROID_HOME"
+    } else {
+        sdk_dir = doctor_env_dir("ANDROID_SDK_ROOT")
+        if !sdk_dir.is_empty() {
+            sdk_env = "ANDROID_SDK_ROOT"
+        }
+    }
+    let java_dir = doctor_env_dir("JAVA_HOME")
+    let bt_dirs = doctor_build_tools_dirs(sdk_dir)
+    let newest_bt = if bt_dirs.is_empty() { "" } else { bt_dirs[0].clone() }
+
+    let text = "zroship $CLI_VERSION ($target)\nAndroid tools by task:\n"
+    let sdk_label = if sdk_env.is_empty() { "ANDROID_HOME/ANDROID_SDK_ROOT" } else { sdk_env.clone() }
+    let sdk_status = if sdk_dir.is_empty() { "not found" } else { sdk_dir.clone() }
+    let bt_status = if newest_bt.is_empty() { "not found" } else { newest_bt.clone() }
+    let java_status = if java_dir.is_empty() { "not found" } else { java_dir.clone() }
+    text.push("  $sdk_label: $sdk_status\n")
+    text.push("  build-tools: $bt_status\n")
+    text.push("  JAVA_HOME: $java_status\n")
+
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_str("version", CLI_VERSION)
+    w.field_str("target", target)
+    w.field_str("platform", "android")
+    w.field_str("android_sdk", sdk_dir)
+    w.field_str("android_sdk_env", sdk_env)
+    w.field_str("build_tools", newest_bt)
+    w.field_str("java_home", java_dir)
+    w.key("tools")
+    w.begin_array()
+
+    let adb_cands: Vec<str> = []
+    if !sdk_dir.is_empty() {
+        adb_cands.push(std.path.join(sdk_dir, "platform-tools/adb"))
+    }
+    doctor_push_tool(mut text, mut w, "adb", "Android device install and launch", doctor_first_exec(adb_cands.view_of(), "adb"))
+
+    for item in [
+        ("apksigner", "Android APK signing and verification"),
+        ("zipalign", "Android APK alignment"),
+        ("aapt2", "Android resource packaging"),
+        ("d8", "Android DEX compilation")
+    ] {
+        let bt_cands: Vec<str> = []
+        for dir in bt_dirs {
+            bt_cands.push(std.path.join(dir, item.0))
+        }
+        doctor_push_tool(mut text, mut w, item.0, item.1, doctor_first_exec(bt_cands.view_of(), item.0))
+    }
+
+    doctor_push_tool(mut text, mut w, "bundletool", "Android App Bundle (.aab) conversion", std.sys.which("bundletool", .BinaryOnly) ?? "")
+
+    for item in [
+        ("java", "Java runtime for Android tools"),
+        ("keytool", "Android keystore management"),
+        ("jarsigner", "Android archive signing")
+    ] {
+        let java_cands: Vec<str> = []
+        if !java_dir.is_empty() {
+            java_cands.push(std.path.join(java_dir, "bin/${item.0}"))
+        }
+        doctor_push_tool(mut text, mut w, item.0, item.1, doctor_first_exec(java_cands.view_of(), item.0))
+    }
+
+    w.end_array()
+    w.end_object()
+    if as_json { return print_out("${w.finish()}\n") }
+    print_out(text)
+}
+
 /// Inspect the host without executing any of the discovered programs.
 fn run_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if args.len() == 2u64 && (args[1] == "--help" || args[1] == "-h") {
-        return print_out("zroship doctor [--json]\nCheck host tools without running them.\n")
-    }
-    if args.len() > 2u64 || (args.len() == 2u64 && args[1] != "--json") {
-        print_err("usage: zroship doctor [--json]")
-        return 2u8
+    let specific = args.len() >= 2u64 && (args[1] == "ios" || args[1] == "android")
+    let help_at = if specific { 2u64 } else { 1u64 }
+    if args.len() == help_at + 1u64 && (args[help_at] == "--help" || args[help_at] == "-h") {
+        return print_out("zroship doctor [ios|android] [--json]\nCheck host tools without running them.\n")
     }
     let target = (try cli_target()).ok() ?? "unsupported"
+    let json = args.len() == help_at + 1u64 && args[help_at] == "--json"
+    if args.len() != help_at && !json {
+        print_err("usage: zroship doctor [ios|android] [--json]")
+        return 2u8
+    }
+    if specific && args[1] == "ios" { return doctor_ios(target, json) }
+    if specific { return doctor_android(target, json) }
     let text = "zroship $CLI_VERSION ($target)\nOptional tools by task:\n"
     let w = std.json.Writer.with_capacity(2048u64)
     w.begin_object()
@@ -33,17 +247,10 @@ fn run_doctor(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio 
         ("/usr/bin/productbuild", "macOS product packages")
     ] {
         let path = std.sys.which(item.0, .BinaryOnly) ?? ""
-        let status = if path.is_empty() { "not found" } else { path.clone() }
-        text.push("  ${item.0}: $status (${item.1})\n")
-        w.begin_object()
-        w.field_str("name", item.0)
-        w.field_str("task", item.1)
-        w.field_bool("available", !path.is_empty())
-        w.field_str("path", path)
-        w.end_object()
+        doctor_push_tool(mut text, mut w, item.0, item.1, path)
     }
     w.end_array()
     w.end_object()
-    if args.len() == 2u64 { return print_out("${w.finish()}\n") }
+    if json { return print_out("${w.finish()}\n") }
     print_out(text)
 }

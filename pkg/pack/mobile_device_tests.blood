@@ -1,0 +1,248 @@
+namespace ship_pack
+
+fn write_fake_tool(path: str, script: str) needs { std.sys.Fs } fails { PackError } {
+    write_file_create_new(path, std.bytes.of_str(script), 0o755u32)?
+}
+
+fn read_log(path: str) -> str needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => { fail pack_err(.Io, "read log: $kind") }
+        std.Malformed => { fail pack_err(.Io, "log is not valid UTF-8") }
+    }
+}
+
+fn make_mobile_fixtures(root: str) -> (str, str, str) needs { std.sys.Fs } fails { PackError } {
+    let bin = std.path.join(root, "bin")
+    let app = std.path.join(root, "Demo.app")
+    let apk = std.path.join(root, "Demo.apk")
+    std.sys.Fs.make_dir_all(bin) catch { e => { fail io_err("mkdir bin", e) } }
+    std.sys.Fs.make_dir_all(app) catch { e => { fail io_err("mkdir app", e) } }
+    write_file_create_new(apk, std.bytes.of_str("fake-apk"), 0o644u32)?
+    (bin, app, apk)
+}
+
+fn expect_config_err(res: Result<(), PackError>) {
+    match res {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert(e.kind == .Config) }
+    }
+}
+
+fn expect_process_err(res: Result<(), PackError>) {
+    match res {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert(e.kind == .Process) }
+    }
+}
+
+test "mobile identifier and activity validation rejects unsafe inputs" {
+    assert(is_valid_device_id("booted"))
+    assert(is_valid_device_id("00008120-001234567890001E"))
+    assert(is_valid_device_id("emulator-5554"))
+    assert(is_valid_device_id("127.0.0.1:5555"))
+    assert(is_valid_device_id("adb-R5CR123._adb-tls-connect._tcp"))
+    assert(!is_valid_device_id(""))
+    assert(!is_valid_device_id("-s"))
+    assert(!is_valid_device_id(".."))
+    assert(!is_valid_device_id("id with space"))
+    assert(!is_valid_device_id("id;touch pwn"))
+    assert(!is_valid_device_id("$(id)"))
+    assert(!is_valid_device_id("a/b"))
+
+    assert(is_valid_ios_bundle_id("com.example.demo"))
+    assert(is_valid_ios_bundle_id("com.my-org.demo2"))
+    assert(!is_valid_ios_bundle_id(""))
+    assert(!is_valid_ios_bundle_id("-com.example.demo"))
+    assert(!is_valid_ios_bundle_id("com.-example.demo"))
+    assert(!is_valid_ios_bundle_id("com.example-.demo"))
+    assert(!is_valid_ios_bundle_id("com..example"))
+    assert(!is_valid_ios_bundle_id("com.example/demo"))
+    assert(!is_valid_ios_bundle_id("com.example.demo;id"))
+
+    assert(valid_android_package_id("com.example.demo"))
+    assert(valid_android_package_id("com.example.my_app2"))
+    assert(!valid_android_package_id(""))
+    assert(!valid_android_package_id("demo"))
+    assert(!valid_android_package_id("com.my-org.demo"))
+    assert(!valid_android_package_id("com.1bad.demo"))
+    assert(!valid_android_package_id("com..demo"))
+    assert(!valid_android_package_id("com.example.demo;id"))
+    assert(!valid_android_package_id("com.example.demo/a"))
+
+    assert(is_valid_android_activity(".MainActivity"))
+    assert(is_valid_android_activity(".ui.MainActivity"))
+    assert(is_valid_android_activity("com.example.demo.MainActivity"))
+    assert(is_valid_android_activity("com.example._Host"))
+    assert(!is_valid_android_activity(""))
+    assert(!is_valid_android_activity("."))
+    assert(!is_valid_android_activity("..MainActivity"))
+    assert(!is_valid_android_activity(".Main."))
+    assert(!is_valid_android_activity("MainActivity"))
+    assert(!is_valid_android_activity(".Main;id"))
+    assert(!is_valid_android_activity("com.example.Main$(id)"))
+    assert(!is_valid_android_activity("com.example.Main Activity"))
+    assert(!is_valid_android_activity("com.example.Main$$Inner"))
+    assert(!is_valid_android_activity("-n"))
+}
+
+test "run_mobile validates inputs before invoking tools" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let (bin, app, apk) = make_mobile_fixtures(root)?
+            let env = std.sys.EnvMap.from([("PATH", bin)]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env) } {
+                expect_config_err(try run_mobile(.Iphone, app, "", "com.example.demo", ""))
+                expect_config_err(try run_mobile(.Iphone, app, "bad;id", "com.example.demo", ""))
+                expect_config_err(try run_mobile(.IosSimulator, app, "-flag", "com.example.demo", ""))
+                expect_config_err(try run_mobile(.IosSimulator, app, "", "com.example.demo", ".MainActivity"))
+                expect_config_err(try run_mobile(.IosSimulator, apk, "", "com.example.demo", ""))
+                expect_config_err(try run_mobile(.Android, app, "", "com.example.demo", ".MainActivity"))
+                expect_config_err(try run_mobile(.Android, apk, "em;id", "com.example.demo", ".MainActivity"))
+                expect_config_err(try run_mobile(.Android, apk, "", "com.example.demo;id", ".MainActivity"))
+                expect_config_err(try run_mobile(.Android, apk, "", "com.example.demo", ".Main;id"))
+                expect_config_err(try run_mobile(.Android, apk, "", "com.example.demo", ""))
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
+
+test "run_mobile drives simctl with explicit or booted simulator and catches silent failures" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let (bin, app, _) = make_mobile_fixtures(root)?
+            let log = std.path.join(root, "xcrun.log")
+            let xcrun = std.path.join(bin, "xcrun")
+            write_fake_tool(
+                xcrun,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$log\"\ncase \"$1 $2\" in\n  'simctl install') exit 0 ;;\n  'simctl launch') printf '%s: 4242\\n' \"$4\" ;;\n  *) exit 9 ;;\nesac\n"
+            )?
+            let env = std.sys.EnvMap.from([("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env) } {
+                run_mobile(.IosSimulator, app, "", "com.example.demo", "")?
+                run_mobile(.IosSimulator, app, "12345678-1234-1234-1234-123456789ABC", "com.example.demo", "")?
+            }
+            let lines = read_log(log)?.trim().split("\n")
+            assert(lines.len() == 4u64)
+            assert(lines[0] == "simctl install booted $app")
+            assert(lines[1] == "simctl launch booted com.example.demo")
+            assert(lines[2] == "simctl install 12345678-1234-1234-1234-123456789ABC $app")
+            assert(lines[3] == "simctl launch 12345678-1234-1234-1234-123456789ABC com.example.demo")
+
+            std.sys.Fs.remove(xcrun) catch { e => { fail io_err("rm xcrun", e) } }
+            write_fake_tool(xcrun, "#!/bin/sh\nexit 0\n")?
+            let env2 = std.sys.EnvMap.from([("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env2) } {
+                expect_process_err(try run_mobile(.IosSimulator, app, "", "com.example.demo", ""))
+            }
+
+            std.sys.Fs.remove(xcrun) catch { e => { fail io_err("rm xcrun", e) } }
+            write_fake_tool(xcrun, "#!/bin/sh\nprintf 'An error was encountered processing the command\\n'\nexit 0\n")?
+            let env3 = std.sys.EnvMap.from([("PATH", bin)]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env3) } {
+                expect_process_err(try run_mobile(.IosSimulator, app, "", "com.example.demo", ""))
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
+
+test "run_mobile drives devicectl for iPhone and rejects wrong bundle or silent no-op" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let (bin, app, _) = make_mobile_fixtures(root)?
+            let log = std.path.join(root, "devicectl.log")
+            let xcrun = std.path.join(bin, "xcrun")
+            write_fake_tool(
+                xcrun,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$log\"\ncase \"$2 $3 $4\" in\n  'device install app') printf 'App installed:\\n• bundleID: com.example.demo\\n' ;;\n  'device process launch') printf 'Launched application with %s bundle identifier.\\n' \"$7\" ;;\n  *) exit 9 ;;\nesac\n"
+            )?
+            let env = std.sys.EnvMap.from([("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            let phone_id = "00008120-001234567890001E"
+            provide { std.sys.Env.Fixed(move env) } {
+                run_mobile(.Iphone, app, phone_id, "com.example.demo", "")?
+            }
+            let lines = read_log(log)?.trim().split("\n")
+            assert(lines.len() == 2u64)
+            assert(lines[0] == "devicectl device install app --device $phone_id $app")
+            assert(lines[1] == "devicectl device process launch --device $phone_id com.example.demo")
+
+            std.sys.Fs.remove(xcrun) catch { e => { fail io_err("rm xcrun", e) } }
+            write_fake_tool(
+                xcrun,
+                "#!/bin/sh\ncase \"$2 $3 $4\" in\n  'device install app') printf 'App installed:\\n• bundleID: com.other.app\\n' ;;\n  'device process launch') printf 'Launched application with com.example.demo bundle identifier.\\n' ;;\nesac\n"
+            )?
+            let env2 = std.sys.EnvMap.from([("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env2) } {
+                expect_process_err(try run_mobile(.Iphone, app, phone_id, "com.example.demo", ""))
+            }
+
+            std.sys.Fs.remove(xcrun) catch { e => { fail io_err("rm xcrun", e) } }
+            write_fake_tool(
+                xcrun,
+                "#!/bin/sh\ncase \"$2 $3 $4\" in\n  'device install app') printf 'App installed:\\n• bundleID: com.example.demo\\n' ;;\n  'device process launch') printf 'Launched application with com.example.demo2 bundle identifier.\\n' ;;\nesac\n"
+            )?
+            let env3 = std.sys.EnvMap.from([("PATH", bin)]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env3) } {
+                expect_process_err(try run_mobile(.Iphone, app, phone_id, "com.example.demo", ""))
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
+
+test "run_mobile drives adb via ANDROID_HOME or PATH and catches exit-0 failures" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let (bin, _, apk) = make_mobile_fixtures(root)?
+            let sdk = std.path.join(root, "sdk")
+            let pt = std.path.join(sdk, "platform-tools")
+            std.sys.Fs.make_dir_all(pt) catch { e => { fail io_err("mkdir pt", e) } }
+            let log = std.path.join(root, "adb.log")
+            let sdk_adb = std.path.join(pt, "adb")
+            write_fake_tool(
+                sdk_adb,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$log\"\ncase \"$*\" in\n  *'install -r'*) printf 'Performing Streamed Install\\nSuccess\\n' ;;\n  *'shell am start -W -n'*) printf 'Starting: Intent { cmp=pkg }\\nStatus: ok\\nComplete\\n' ;;\n  *) exit 9 ;;\nesac\n"
+            )?
+            let env = std.sys.EnvMap.from([("ANDROID_HOME", sdk), ("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env) } {
+                run_mobile(.Android, apk, "", "com.example.demo", ".MainActivity")?
+                run_mobile(.Android, apk, "emulator-5554", "com.example.errorapp", "com.example.errorapp.MainActivity")?
+            }
+            let lines = read_log(log)?.trim().split("\n")
+            assert(lines.len() == 4u64)
+            assert(lines[0] == "install -r $apk")
+            assert(lines[1] == "shell am start -W -n com.example.demo/.MainActivity")
+            assert(lines[2] == "-s emulator-5554 install -r $apk")
+            assert(lines[3] == "-s emulator-5554 shell am start -W -n com.example.errorapp/com.example.errorapp.MainActivity")
+
+            let path_adb = std.path.join(bin, "adb")
+            let fail_log = std.path.join(root, "fail-adb.log")
+            write_fake_tool(path_adb, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$fail_log\"\nprintf 'Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\\n'\nexit 0\n")?
+            let env_fail_install = std.sys.EnvMap.from([("PATH", bin.clone())]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env_fail_install) } {
+                expect_process_err(try run_mobile(.Android, apk, "", "com.example.demo", ".MainActivity"))
+            }
+            assert(read_log(fail_log)?.trim().split("\n").len() == 1u64)
+
+            std.sys.Fs.remove(path_adb) catch { e => { fail io_err("rm adb", e) } }
+            write_fake_tool(
+                path_adb,
+                "#!/bin/sh\ncase \"$*\" in\n  *'install -r'*) printf 'Success\\n' ;;\n  *'shell am start -W -n'*) printf 'Error type 3\\nError: Activity class does not exist.\\n' ;;\nesac\nexit 0\n"
+            )?
+            let env_fail_start = std.sys.EnvMap.from([("PATH", bin)]) catch { _ => { fail pack_err(.Config, "env") } }
+            provide { std.sys.Env.Fixed(move env_fail_start) } {
+                expect_process_err(try run_mobile(.Android, apk, "", "com.example.demo", ".MainActivity"))
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}

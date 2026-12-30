@@ -1,0 +1,858 @@
+namespace ship_pack
+
+// Standalone Android APK and Play AAB packaging using Android SDK tools, zip, jarsigner, and bundletool.
+
+const ANDROID_STORE_PASS_ENV: str = "ZROSHIP_STORE_PASSWORD"
+const ANDROID_KEY_PASS_ENV: str = "ZROSHIP_KEY_PASSWORD"
+const ANDROID_KEYSTORE_ENV: str = "ZROSHIP_KEYSTORE"
+const ANDROID_KEY_ALIAS_ENV: str = "ZROSHIP_KEY_ALIAS"
+const ANDROID_DEBUG_ALIAS: str = "androiddebugkey"
+const ANDROID_DEBUG_PASSWORD: str = "android"
+const ANDROID_REDACT_MARKER: str = "[redacted]"
+const ANDROID_RES_ATTR_NS: str = "http://schemas.android.com/apk/res/android:"
+const ANDROID_DEBUGGABLE_RES_ID: str = "0x0101000f"
+const ANDROID_TEST_ONLY_RES_ID: str = "0x01010272"
+const ANDROID_DEX_HEADER_SIZE: u64 = 112u64
+const ANDROID_DEX_MAX_SIZE: u64 = 0xffffffffu64
+const ANDROID_DEX_ENDIAN_TAG: u32 = 0x12345678u32
+const ANDROID_MIN_APK_BUILD_TOOLS_MAJOR: u64 = 35u64
+const ANDROID_BUNDLE_CONFIG_16K: str = r#"{
+  "optimizations": {
+    "uncompressNativeLibraries": {
+      "enabled": true,
+      "alignment": "PAGE_ALIGNMENT_16K"
+    }
+  },
+  "compression": {
+    "uncompressedGlob": [
+      "assets/**"
+    ]
+  }
+}
+"#
+
+/// Inputs for packaging a standalone Android APK or Play App Bundle. All paths resolve relative to cwd.
+@derive(Eq, Show, std.Json)
+pub struct AndroidInput {
+    pub manifest: str
+    pub dex: str
+    pub resources: str = ""
+    pub libraries: str = ""
+    pub assets: str = ""
+}
+
+/// Output artifact format for Android packaging.
+@derive(Copy, Eq, Show)
+pub enum AndroidFormat {
+    Apk
+    Aab
+}
+
+struct AndroidTools {
+    aapt2: str
+    zipalign: str
+    apksigner_jar: str
+    android_jar: str
+    java: str
+    jarsigner: str
+}
+
+struct AndroidSigning {
+    keystore: str
+    alias: str
+    store_pass: str
+    key_pass: str
+}
+
+fn android_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+fn android_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+fn android_is_safe_entry_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == 0x2fu8 || b == 0x5cu8 { return false }
+    }
+    true
+}
+
+/// Parses `35.0.0`, `android-36`, or `android-37.0` into numeric segments.
+/// Rejects preview and extension suffixes such as `37.0.0-rc1` or `android-36-ext18`.
+fn android_parse_version_parts(name: str) -> Option<Vec<u64>> {
+    let rest = (try name.strip_prefix("android-")).ok() ?? name
+    if rest.is_empty() { return .None }
+    let parts: Vec<u64> = []
+    for seg in rest.split(".") {
+        if seg.is_empty() { return .None }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+        let v = std.num.parse_u64(seg) catch {
+            std.Malformed => { return .None }
+            std.Overflow => { return .None }
+        }
+        parts.push(v)
+    }
+    if parts.is_empty() { .None } else { .Some(move parts) }
+}
+
+fn android_cmp_version_parts(a: [u64], b: [u64]) -> Ordering {
+    let n = std.num.max(a.len(), b.len())
+    for i in 0u64..n {
+        let av = if i < a.len() { a[i] } else { 0u64 }
+        let bv = if i < b.len() { b[i] } else { 0u64 }
+        if av < bv { return .Less }
+        if av > bv { return .Greater }
+    }
+    .Equal
+}
+
+fn android_build_tools_complete(dir: str, format: AndroidFormat) -> bool needs { std.sys.Fs } {
+    if !android_has_resolved_kind(dir, .Dir) { return false }
+    if !android_has_resolved_kind("$dir/aapt2", .File) { return false }
+    if format is .Apk {
+        if !android_has_resolved_kind("$dir/zipalign", .File) { return false }
+        if !android_has_resolved_kind("$dir/lib/apksigner.jar", .File) { return false }
+    }
+    true
+}
+
+fn android_platform_complete(dir: str) -> bool needs { std.sys.Fs } {
+    android_has_resolved_kind(dir, .Dir) && android_has_resolved_kind("$dir/android.jar", .File)
+}
+
+fn android_newest_build_tools(base: str, format: AndroidFormat) -> str needs { std.sys.Fs } {
+    let best = ""
+    let best_parts: Vec<u64> = []
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => { return "" } }
+    for e in entries {
+        let .Some(parts) = android_parse_version_parts(e.name) else { continue }
+        if format is .Apk && parts[0] < ANDROID_MIN_APK_BUILD_TOOLS_MAJOR { continue }
+        if !android_build_tools_complete("$base/${e.name}", format) { continue }
+        if best.is_empty() || android_cmp_version_parts(parts.view_of(), best_parts.view_of()) == .Greater {
+            best = e.name.clone()
+            best_parts = move parts
+        }
+    }
+    best
+}
+
+fn android_newest_platform(base: str) -> str needs { std.sys.Fs } {
+    let best = ""
+    let best_parts: Vec<u64> = []
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => { return "" } }
+    for e in entries {
+        let .Some(parts) = android_parse_version_parts(e.name) else { continue }
+        if !android_platform_complete("$base/${e.name}") { continue }
+        if best.is_empty() || android_cmp_version_parts(parts.view_of(), best_parts.view_of()) == .Greater {
+            best = e.name.clone()
+            best_parts = move parts
+        }
+    }
+    best
+}
+
+fn android_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32() |
+        (bytes[off + 1u64].to_u32() << 8u32) |
+        (bytes[off + 2u64].to_u32() << 16u32) |
+        (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+fn android_is_supported_dex_version(b4: u8, b5: u8, b6: u8) -> bool {
+    if b4 != 0x30u8 { return false }
+    if b5 == 0x33u8 {
+        return b6 == 0x35u8 || b6 == 0x37u8 || b6 == 0x38u8 || b6 == 0x39u8
+    }
+    // DEX 041 is an experimental container, not a standalone 0x70-byte header.
+    b5 == 0x34u8 && b6 == 0x30u8
+}
+
+fn android_validate_dex_header(header: [u8], actual_len: u64) fails { PackError } {
+    if actual_len < ANDROID_DEX_HEADER_SIZE || actual_len > ANDROID_DEX_MAX_SIZE || header.len() < ANDROID_DEX_HEADER_SIZE {
+        fail pack_err(.Config, "dex file must be at least 112 bytes and fit in a 32-bit DEX header")
+    }
+    if header[0] != 0x64u8 || header[1] != 0x65u8 || header[2] != 0x78u8 || header[3] != 0x0au8 || header[7] != 0x00u8 {
+        fail pack_err(.Config, "dex file has invalid DEX magic header")
+    }
+    if !android_is_supported_dex_version(header[4], header[5], header[6]) {
+        fail pack_err(.Config, "dex file has unsupported DEX version")
+    }
+    let file_size = android_read_u32_le(header, 32u64)
+    if file_size.to_u64() != actual_len {
+        fail pack_err(.Config, "dex header file_size does not match actual file length")
+    }
+    let header_size = android_read_u32_le(header, 36u64)
+    if header_size.to_u64() != ANDROID_DEX_HEADER_SIZE {
+        fail pack_err(.Config, "dex header_size must be 0x70 bytes")
+    }
+    let endian_tag = android_read_u32_le(header, 40u64)
+    if endian_tag != ANDROID_DEX_ENDIAN_TAG {
+        fail pack_err(.Config, "dex header endian_tag must be 0x12345678")
+    }
+}
+
+fn android_validate_dex_file(path: str) needs { std.sys.Fs } fails { PackError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => { fail io_err("open dex $path", e) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => { fail io_err("stat dex $path", e) }
+    }
+    if st.kind != .File {
+        fail pack_err(.Config, "dex must be a regular file: $path")
+    }
+    if st.len < ANDROID_DEX_HEADER_SIZE || st.len > ANDROID_DEX_MAX_SIZE {
+        fail pack_err(.Config, "dex file must be at least 112 bytes and fit in a 32-bit DEX header: $path")
+    }
+    let header = std.sys.Fs.read_exact_at(fd, 0u64, ANDROID_DEX_HEADER_SIZE) catch {
+        e => { fail io_err("read dex header $path", e) }
+    }
+    android_validate_dex_header(header.view_of(), st.len)?
+}
+
+fn android_jarsigner_verified(output: str) -> bool {
+    let lower = std.text.ascii_lower_str(output)
+    lower.contains("jar verified.") && !lower.contains("jar is unsigned")
+}
+
+fn android_has_resolved_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return false } }
+    let st = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => { return false } }
+    st.kind == kind
+}
+
+fn android_has_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { return false } }
+    st.kind == .File
+}
+
+fn android_require_input_file(path: str, label: str, non_empty: bool) -> str needs { std.sys.Fs } fails { PackError } {
+    if path.is_empty() || android_has_nul(path) || path.ends_with("/") {
+        fail pack_err(.Config, "$label path must be a valid regular file path")
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        e => { fail io_err("stat $label $path", e) }
+    }
+    if st.kind != .File {
+        fail pack_err(.Config, "$label must be a regular file: $path")
+    }
+    if non_empty && st.len == 0u64 {
+        fail pack_err(.Config, "$label file must be non-empty: $path")
+    }
+    path.clone()
+}
+
+fn android_validate_dir_opt(path: str, label: str) -> str needs { std.sys.Fs } fails { PackError } {
+    if path.is_empty() { return "" }
+    if android_has_nul(path) {
+        fail pack_err(.Config, "$label path must not contain NUL bytes")
+    }
+    let clean = trim_trailing_slashes(path)
+    let st = std.sys.Fs.lstat(clean) catch {
+        e => { fail io_err("stat $label $clean", e) }
+    }
+    if st.kind != .Dir {
+        fail pack_err(.Config, "$label must be a directory: $clean")
+    }
+    clean
+}
+
+fn android_copy_tree(src: str, dst: str, label: str, require_subdir: bool) -> u64 needs { std.sys.Fs } fails { PackError } {
+    let entries = std.sys.Fs.list(src) catch {
+        e => { fail io_err("list $label $src", e) }
+    }
+    std.sys.Fs.make_dir_all(dst) catch {
+        e => { fail io_err("create $dst", e) }
+    }
+    let count = 0u64
+    for e in entries {
+        if !android_is_safe_entry_name(e.name) {
+            fail pack_err(.Config, "invalid entry name in $label: ${e.name}")
+        }
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        let st = std.sys.Fs.lstat(from) catch {
+            err => { fail io_err("stat $label entry $from", err) }
+        }
+        if st.kind == .Dir {
+            count += android_copy_tree(from, to, label, false)?
+        } else if st.kind == .File {
+            if require_subdir {
+                fail pack_err(.Config, "$label must contain subdirectories rather than top-level file: ${e.name}")
+            }
+            copy_file_no_clobber(from, to, 0o644u32)?
+            count += 1u64
+        } else {
+            fail pack_err(.Config, "$label must not contain symlinks or special files: $from")
+        }
+    }
+    count
+}
+
+fn android_leading_spaces(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == 0x20u8 {
+        n += 1u64
+    }
+    n
+}
+
+fn android_attr_is_android_name(key: str, name: str, res_id: str) -> bool {
+    let full = "$ANDROID_RES_ATTR_NS$name"
+    let short = "android:$name"
+    if key == full || key.starts_with("$full(") || key == short || key.starts_with("$short(") {
+        return true
+    }
+    (key.starts_with(ANDROID_RES_ATTR_NS) || key.starts_with("android:")) && key.contains("($res_id)")
+}
+
+fn android_attr_value(trimmed: str, name: str, res_id: str) -> Option<str> {
+    let rest = (try trimmed.strip_prefix("A: ")).ok() ?? { return .None }
+    let eq = rest.find("=") catch { std.NotFound => { return .None } }
+    let key = rest[0u64..eq].trim()
+    if !android_attr_is_android_name(key, name, res_id) {
+        return .None
+    }
+    let val = rest[(eq + 1u64)..rest.len()].trim()
+    .Some(val)
+}
+
+/// Checks `aapt2 dump xmltree <apk> --file AndroidManifest.xml` output for release builds.
+/// Fails closed unless `android:debuggable` and `android:testOnly` are absent or literal `false`.
+fn android_manifest_release_issue(xmltree: str) -> Option<str> {
+    let in_app_attrs = false
+    let app_indent = 0u64
+    for line in xmltree.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let indent = android_leading_spaces(line)
+        if in_app_attrs && (indent <= app_indent || trimmed.starts_with("E: ")) {
+            in_app_attrs = false
+        }
+        if trimmed == "E: application" || trimmed.starts_with("E: application ") {
+            in_app_attrs = true
+            app_indent = indent
+            continue
+        }
+        if !in_app_attrs { continue }
+        if android_attr_value(trimmed, "debuggable", ANDROID_DEBUGGABLE_RES_ID) is .Some(val) {
+            if !(val == "false" || val.starts_with("false ")) {
+                return .Some("release manifest must not enable android:debuggable")
+            }
+        }
+        if android_attr_value(trimmed, "testOnly", ANDROID_TEST_ONLY_RES_ID) is .Some(val) {
+            if !(val == "false" || val.starts_with("false ")) {
+                return .Some("release manifest must not enable android:testOnly")
+            }
+        }
+    }
+    .None
+}
+
+fn android_redact_secrets(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for s in secrets {
+        if !s.is_empty() {
+            out = out.replace(s, ANDROID_REDACT_MARKER)
+        }
+    }
+    out
+}
+
+fn android_is_skipped_env_key(key: str, overrides: [(str, str)], strip: [str]) -> bool {
+    if key == "BLOOD_PROFILE_STATS_FD" || key == "BLOOD_PROFILE_ALLOC_SITES" || key == "BLOOD_PROFILE_STATS_PPID" {
+        return true
+    }
+    for s in strip {
+        if key == s { return true }
+    }
+    for ov in overrides {
+        if key == ov.0 { return true }
+    }
+    false
+}
+
+fn android_build_child_env(vars: [(str, str)], overrides: [(str, str)], strip: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in vars {
+        if android_is_skipped_env_key(entry.0, overrides, strip) { continue }
+        out.push("${entry.0}=${entry.1}")
+    }
+    for ov in overrides {
+        out.push("${ov.0}=${ov.1}")
+    }
+    out
+}
+
+fn android_env_without_secrets() -> Vec<str> needs { std.sys.Env } {
+    android_build_child_env(
+        std.sys.Env.vars().view_of(),
+        [],
+        [ANDROID_STORE_PASS_ENV, ANDROID_KEY_PASS_ENV]
+    )
+}
+
+fn android_env_with_signing(signing: AndroidSigning) -> Vec<str> needs { std.sys.Env } {
+    let overrides: Vec<(str, str)> = [
+        (ANDROID_STORE_PASS_ENV, signing.store_pass.clone()),
+        (ANDROID_KEY_PASS_ENV, signing.key_pass.clone())
+    ]
+    android_build_child_env(
+        std.sys.Env.vars().view_of(),
+        overrides.view_of(),
+        [ANDROID_KEYSTORE_ENV, ANDROID_KEY_ALIAS_ENV, ANDROID_STORE_PASS_ENV, ANDROID_KEY_PASS_ENV]
+    )
+}
+
+fn android_require_env_value(val: Option<str>, name: str, allow_ctrl: bool) -> str fails { PackError } {
+    let .Some(v) = val else {
+        fail pack_err(.Config, "missing required signing environment variable: $name")
+    }
+    if v.is_empty() {
+        fail pack_err(.Config, "missing required signing environment variable: $name")
+    }
+    if android_has_nul(v) || (!allow_ctrl && android_has_ctrl(v)) {
+        fail pack_err(.Config, "invalid value in signing environment variable: $name")
+    }
+    v.clone()
+}
+
+fn android_validate_signing_values(
+    debug: bool,
+    format: AndroidFormat,
+    home: Option<str>,
+    keystore: Option<str>,
+    alias: Option<str>,
+    store_pass: Option<str>,
+    key_pass: Option<str>
+) -> AndroidSigning fails { PackError } {
+    if debug {
+        if format is .Aab {
+            fail pack_err(.Config, "debug signing is only supported for APK output")
+        }
+        let .Some(h) = home else {
+            fail pack_err(.Config, "HOME must be set to locate existing ~/.android/debug.keystore")
+        }
+        if h.is_empty() || android_has_nul(h) {
+            fail pack_err(.Config, "HOME must be a valid path to locate existing ~/.android/debug.keystore")
+        }
+        let trimmed_home = trim_trailing_slashes(h)
+        return AndroidSigning {
+            keystore: "$trimmed_home/.android/debug.keystore",
+            alias: ANDROID_DEBUG_ALIAS,
+            store_pass: ANDROID_DEBUG_PASSWORD,
+            key_pass: ANDROID_DEBUG_PASSWORD
+        }
+    }
+    let ks = android_require_env_value(keystore, ANDROID_KEYSTORE_ENV, false)?
+    let key_alias = android_require_env_value(alias, ANDROID_KEY_ALIAS_ENV, false)?
+    if key_alias.starts_with("-") {
+        fail pack_err(.Config, "invalid value in signing environment variable: $ANDROID_KEY_ALIAS_ENV")
+    }
+    let sp = android_require_env_value(store_pass, ANDROID_STORE_PASS_ENV, true)?
+    let kp = android_require_env_value(key_pass, ANDROID_KEY_PASS_ENV, true)?
+    AndroidSigning { keystore: ks, alias: key_alias, store_pass: sp, key_pass: kp }
+}
+
+fn android_resolve_signing(format: AndroidFormat, debug: bool) -> AndroidSigning needs { std.sys.Fs, std.sys.Env } fails { PackError } {
+    let signing = android_validate_signing_values(
+        debug,
+        format,
+        std.sys.Env.var_non_empty("HOME"),
+        std.sys.Env.var_non_empty(ANDROID_KEYSTORE_ENV),
+        std.sys.Env.var_non_empty(ANDROID_KEY_ALIAS_ENV),
+        std.sys.Env.var_non_empty(ANDROID_STORE_PASS_ENV),
+        std.sys.Env.var_non_empty(ANDROID_KEY_PASS_ENV)
+    )?
+    if !android_has_regular_file(signing.keystore) {
+        if debug {
+            fail pack_err(.Config, "existing debug keystore not found: ${signing.keystore}")
+        }
+        fail pack_err(.Config, "signing keystore must be an existing regular file: ${signing.keystore}")
+    }
+    // Resolve relative keystore paths before running apksigner or jarsigner in a temp cwd.
+    let resolved_ks = std.sys.Fs.resolve(signing.keystore) catch {
+        e => { fail io_err("resolve signing keystore ${signing.keystore}", e) }
+    }
+    AndroidSigning {
+        keystore: resolved_ks,
+        alias: signing.alias,
+        store_pass: signing.store_pass,
+        key_pass: signing.key_pass
+    }
+}
+
+fn android_find_tools(format: AndroidFormat, debug: bool) -> AndroidTools needs { std.sys.Fs, std.sys.Env } fails { PackError } {
+    let sdk_raw = std.sys.Env.var_non_empty("ANDROID_HOME") ?? std.sys.Env.var_non_empty("ANDROID_SDK_ROOT") ?? ""
+    if sdk_raw.is_empty() || android_has_nul(sdk_raw) {
+        fail pack_err(.Config, "set ANDROID_HOME or ANDROID_SDK_ROOT to your Android SDK directory")
+    }
+    let sdk_clean = trim_trailing_slashes(sdk_raw)
+    if !android_has_resolved_kind(sdk_clean, .Dir) {
+        fail pack_err(.Config, "Android SDK directory not found: $sdk_clean")
+    }
+    let sdk = std.sys.Fs.resolve(sdk_clean) catch {
+        e => { fail io_err("resolve Android SDK $sdk_clean", e) }
+    }
+    let tools_ver = android_newest_build_tools("$sdk/build-tools", format)
+    let platform_ver = android_newest_platform("$sdk/platforms")
+    if tools_ver.is_empty() || platform_ver.is_empty() {
+        if format is .Apk {
+            fail pack_err(.Config, "Android SDK in $sdk is missing complete build-tools 35+ (for 16KB zipalign) or complete platforms")
+        }
+        fail pack_err(.Config, "Android SDK in $sdk is missing complete build-tools or complete platforms")
+    }
+    let tools_dir = "$sdk/build-tools/$tools_ver"
+    let aapt2 = "$tools_dir/aapt2"
+    let zipalign = "$tools_dir/zipalign"
+    let apksigner_jar = "$tools_dir/lib/apksigner.jar"
+    let android_jar = "$sdk/platforms/$platform_ver/android.jar"
+    let java_home = std.sys.Env.var_non_empty("JAVA_HOME") ?? ""
+    let java = "java"
+    let jarsigner = "jarsigner"
+    if !java_home.is_empty() {
+        if android_has_nul(java_home) {
+            fail pack_err(.Config, "JAVA_HOME must not contain NUL bytes")
+        }
+        let jh_clean = trim_trailing_slashes(java_home)
+        let jh = std.sys.Fs.resolve(jh_clean) catch {
+            e => { fail io_err("resolve JAVA_HOME $jh_clean", e) }
+        }
+        java = "$jh/bin/java"
+        jarsigner = "$jh/bin/jarsigner"
+        if !android_has_resolved_kind(java, .File) {
+            fail pack_err(.Config, "JAVA_HOME java executable not found: $java")
+        }
+        if format is .Aab && !debug && !android_has_resolved_kind(jarsigner, .File) {
+            fail pack_err(.Config, "JAVA_HOME jarsigner executable not found: $jarsigner")
+        }
+    }
+    AndroidTools {
+        aapt2: aapt2,
+        zipalign: zipalign,
+        apksigner_jar: apksigner_jar,
+        android_jar: android_jar,
+        java: java,
+        jarsigner: jarsigner
+    }
+}
+
+fn android_run_cmd(
+    program: str,
+    cwd: str,
+    args: [str],
+    env: Vec<str>,
+    secrets: [str],
+    missing_hint: str
+) -> str needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(env.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            let detail = if output.stderr.trim().len() > 0u64 {
+                output.stderr.trim()
+            } else {
+                output.stdout.trim()
+            }
+            let safe = android_redact_secrets(detail, secrets)
+            fail pack_err(.Process, "$program failed: $safe")
+        }
+        e => {
+            let safe = android_redact_secrets("$e", secrets)
+            fail pack_err(.Process, "$missing_hint: $safe")
+        }
+    }
+    out.stdout
+}
+
+fn android_link_resources(
+    tools: AndroidTools,
+    tmp: str,
+    res_dir: str,
+    res_count: u64,
+    manifest: str,
+    out_apk: str,
+    proto: bool,
+    env: Vec<str>
+) needs { std.sys.Process } fails { PackError } {
+    let args: Vec<str> = ["link"]
+    if proto {
+        args.push("--proto-format")
+    }
+    args.push("-o")
+    args.push(out_apk.clone())
+    args.push("-I")
+    args.push(tools.android_jar.clone())
+    args.push("--manifest")
+    args.push(manifest.clone())
+    if res_count > 0u64 {
+        let res_zip = "$tmp/res.zip"
+        let _ = android_run_cmd(
+            tools.aapt2,
+            tmp,
+            ["compile", "--dir", res_dir.clone(), "-o", res_zip.clone()],
+            env.clone(),
+            [],
+            "run aapt2 compile"
+        )?
+        args.push(res_zip)
+        args.push("--auto-add-overlay")
+    }
+    let _ = android_run_cmd(tools.aapt2, tmp, args.view_of(), env, [], "run aapt2 link")?
+}
+
+fn android_check_release_manifest(
+    tools: AndroidTools,
+    tmp: str,
+    linked_apk: str,
+    env: Vec<str>
+) needs { std.sys.Process } fails { PackError } {
+    let tree = android_run_cmd(
+        tools.aapt2,
+        tmp,
+        ["dump", "xmltree", linked_apk.clone(), "--file", "AndroidManifest.xml"],
+        env,
+        [],
+        "inspect linked AndroidManifest.xml with aapt2"
+    )?
+    if android_manifest_release_issue(tree) is .Some(reason) {
+        fail pack_err(.Config, reason)
+    }
+}
+
+fn android_build_apk(
+    tools: AndroidTools,
+    signing: AndroidSigning,
+    tmp: str,
+    manifest: str,
+    dex: str,
+    res_dir: str,
+    res_count: u64,
+    libs_dir: str,
+    assets_dir: str,
+    debug: bool
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let clean_env = android_env_without_secrets()
+    let raw_apk = "$tmp/raw.apk"
+    android_link_resources(tools, tmp, res_dir, res_count, manifest, raw_apk, false, clean_env.clone())?
+    if !debug {
+        android_check_release_manifest(tools, tmp, raw_apk, clean_env.clone())?
+    }
+    let stage = "$tmp/apk_stage"
+    std.sys.Fs.make_dir_all(stage) catch { e => { fail io_err("create $stage", e) } }
+    copy_file_no_clobber(dex, "$stage/classes.dex", 0o644u32)?
+    let lib_count = if libs_dir.is_empty() { 0u64 } else {
+        android_copy_tree(libs_dir, "$stage/lib", "libraries", true)?
+    }
+    let asset_count = if assets_dir.is_empty() { 0u64 } else {
+        android_copy_tree(assets_dir, "$stage/assets", "assets", false)?
+    }
+    let store_args: Vec<str> = ["-q", "-0", "-r", raw_apk.clone(), "classes.dex"]
+    if lib_count > 0u64 {
+        store_args.push("lib")
+    }
+    if asset_count > 0u64 {
+        // Store APK assets uncompressed so AssetManager.openFd works on all assets.
+        store_args.push("assets")
+    }
+    let _ = android_run_cmd("zip", stage, store_args.view_of(), clean_env.clone(), [], "install zip and put it on PATH")?
+    let aligned_apk = "$tmp/aligned.apk"
+    let _ = android_run_cmd(tools.zipalign, tmp, ["-f", "-P", "16", "4", raw_apk, aligned_apk.clone()], clean_env.clone(), [], "run zipalign")?
+    let signed_apk = "$tmp/signed.apk"
+    let secrets: Vec<str> = [signing.store_pass.clone(), signing.key_pass.clone()]
+    let sign_env = android_env_with_signing(signing.clone())
+    let _ = android_run_cmd(
+        tools.java,
+        tmp,
+        [
+            "-jar", tools.apksigner_jar.clone(),
+            "sign",
+            "--ks", signing.keystore.clone(),
+            "--ks-key-alias", signing.alias.clone(),
+            "--ks-pass", "env:$ANDROID_STORE_PASS_ENV",
+            "--key-pass", "env:$ANDROID_KEY_PASS_ENV",
+            "--v4-signing-enabled", "false",
+            "--out", signed_apk.clone(),
+            aligned_apk
+        ],
+        sign_env,
+        secrets.view_of(),
+        "run apksigner"
+    )?
+    let _ = android_run_cmd(tools.zipalign, tmp, ["-c", "-P", "16", "4", signed_apk.clone()], clean_env, [], "verify APK alignment with zipalign")?
+    signed_apk
+}
+
+fn android_build_aab(
+    tools: AndroidTools,
+    signing: AndroidSigning,
+    tmp: str,
+    manifest: str,
+    dex: str,
+    res_dir: str,
+    res_count: u64,
+    libs_dir: str,
+    assets_dir: str
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let clean_env = android_env_without_secrets()
+    let proto_apk = "$tmp/proto.apk"
+    android_link_resources(tools, tmp, res_dir, res_count, manifest, proto_apk, true, clean_env.clone())?
+    android_check_release_manifest(tools, tmp, proto_apk, clean_env.clone())?
+    let proto_out = "$tmp/proto_out"
+    std.sys.Fs.make_dir_all(proto_out) catch { e => { fail io_err("create $proto_out", e) } }
+    let _ = android_run_cmd("unzip", tmp, ["-q", proto_apk, "-d", proto_out.clone()], clean_env.clone(), [], "install unzip and put it on PATH")?
+    let base = "$tmp/base"
+    std.sys.Fs.make_dir_all("$base/manifest") catch { e => { fail io_err("create $base/manifest", e) } }
+    std.sys.Fs.make_dir_all("$base/dex") catch { e => { fail io_err("create $base/dex", e) } }
+    copy_file_no_clobber("$proto_out/AndroidManifest.xml", "$base/manifest/AndroidManifest.xml", 0o644u32)?
+    copy_file_no_clobber("$proto_out/resources.pb", "$base/resources.pb", 0o644u32)?
+    let has_proto_res = match try std.sys.Fs.lstat("$proto_out/res") {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+    let proto_res_count = if has_proto_res {
+        android_copy_tree("$proto_out/res", "$base/res", "compiled resources", false)?
+    } else {
+        0u64
+    }
+    copy_file_no_clobber(dex, "$base/dex/classes.dex", 0o644u32)?
+    let lib_count = if libs_dir.is_empty() { 0u64 } else {
+        android_copy_tree(libs_dir, "$base/lib", "libraries", true)?
+    }
+    let asset_count = if assets_dir.is_empty() { 0u64 } else {
+        android_copy_tree(assets_dir, "$base/assets", "assets", false)?
+    }
+    let base_zip = "$tmp/base.zip"
+    let zip_args: Vec<str> = ["-q", "-r", base_zip.clone(), "manifest", "resources.pb", "dex"]
+    if proto_res_count > 0u64 {
+        zip_args.push("res")
+    }
+    let _ = android_run_cmd("zip", base, zip_args.view_of(), clean_env.clone(), [], "install zip and put it on PATH")?
+    if lib_count > 0u64 || asset_count > 0u64 {
+        let store_args: Vec<str> = ["-q", "-0", "-r", base_zip.clone()]
+        if lib_count > 0u64 {
+            store_args.push("lib")
+        }
+        if asset_count > 0u64 {
+            store_args.push("assets")
+        }
+        let _ = android_run_cmd("zip", base, store_args.view_of(), clean_env.clone(), [], "install zip and put it on PATH")?
+    }
+    let bundle_cfg = "$tmp/BundleConfig.json"
+    write_file_create_new(bundle_cfg, std.bytes.of_str(ANDROID_BUNDLE_CONFIG_16K), 0o644u32)?
+    let unsigned_aab = "$tmp/unsigned.aab"
+    let _ = android_run_cmd(
+        "bundletool",
+        tmp,
+        ["build-bundle", "--modules=$base_zip", "--output=$unsigned_aab", "--config=$bundle_cfg"],
+        clean_env.clone(),
+        [],
+        "install bundletool and put it on PATH"
+    )?
+    let signed_aab = "$tmp/signed.aab"
+    let secrets: Vec<str> = [signing.store_pass.clone(), signing.key_pass.clone()]
+    let sign_env = android_env_with_signing(signing.clone())
+    let _ = android_run_cmd(
+        tools.jarsigner,
+        tmp,
+        [
+            "-keystore", signing.keystore.clone(),
+            "-storepass:env", ANDROID_STORE_PASS_ENV,
+            "-keypass:env", ANDROID_KEY_PASS_ENV,
+            "-signedjar", signed_aab.clone(),
+            unsigned_aab,
+            signing.alias.clone()
+        ],
+        sign_env,
+        secrets.view_of(),
+        "run jarsigner"
+    )?
+    let verify_out = android_run_cmd(
+        tools.jarsigner,
+        tmp,
+        ["-J-Duser.language=en", "-verify", signed_aab.clone()],
+        clean_env.clone(),
+        [],
+        "verify signed AAB with jarsigner"
+    )?
+    if !android_jarsigner_verified(verify_out) {
+        fail pack_err(.Process, "jarsigner did not confirm a valid signature on the AAB")
+    }
+    let _ = android_run_cmd(
+        "bundletool",
+        tmp,
+        ["validate", "--bundle=$signed_aab"],
+        clean_env,
+        [],
+        "validate AAB with bundletool"
+    )?
+    signed_aab
+}
+
+/// Packages and signs a standalone Android APK or Google Play AAB without overwriting existing outputs.
+pub fn build_android(
+    c: AndroidInput,
+    format: AndroidFormat,
+    output: str,
+    debug: bool
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { PackError } {
+    let suffix = match format {
+        .Apk => ".apk"
+        .Aab => ".aab"
+    }
+    validate_output_suffix(output, suffix)?
+    let signing = android_resolve_signing(format, debug)?
+    let manifest_src = android_require_input_file(c.manifest, "manifest", true)?
+    let dex_src = android_require_input_file(c.dex, "dex", true)?
+    let res_src = android_validate_dir_opt(c.resources, "resources")?
+    let libs_src = android_validate_dir_opt(c.libraries, "libraries")?
+    let assets_src = android_validate_dir_opt(c.assets, "assets")?
+    let tools = android_find_tools(format, debug)?
+    ensure_absent(output)?
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        let manifest = "$tmp/AndroidManifest.xml"
+        let dex = "$tmp/classes.dex"
+        copy_file_no_clobber(manifest_src, manifest, 0o644u32)?
+        copy_file_no_clobber(dex_src, dex, 0o644u32)?
+        android_validate_dex_file(dex)?
+        let res_dir = "$tmp/res_in"
+        let res_count = if res_src.is_empty() { 0u64 } else {
+            android_copy_tree(res_src, res_dir, "resources", true)?
+        }
+        let staged = match format {
+            .Apk => android_build_apk(tools, signing, tmp, manifest, dex, res_dir, res_count, libs_src, assets_src, debug)?
+            .Aab => android_build_aab(tools, signing, tmp, manifest, dex, res_dir, res_count, libs_src, assets_src)?
+        }
+        ensure_output_parent(output)?
+        copy_file_no_clobber(staged, output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    // Do not report failure after the final artifact has already been published.
+    match cleanup {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}

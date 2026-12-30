@@ -25,7 +25,7 @@ fn publish(move file: std.sys.AtomicFile, path: str) needs { std.sys.Fs } fails 
 fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, ship_patch.PatchError, ship_encode.DeltaEncodeError } {
     if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out(std.bytes.of_str("${USAGE}zroship --version\nzroship doctor [--json]\n$UPDATE_HELP").view_of())?
+        std.sys.Stdio.write_out(std.bytes.of_str("${USAGE}${MOBILE_USAGE}zroship --version\nzroship doctor [ios|android] [--json]\n$UPDATE_HELP").view_of())?
         return 0u8
     }
     if args.len() == 3u64 && args[0] == "delta" && args[1] == "inspect" {
@@ -44,7 +44,7 @@ fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     }
     if args.len() != 6u64 || args[0] != "delta" || args[4] != "-o" ||
         (args[1] != "create" && args[1] != "apply") {
-        std.sys.Stdio.eprintln(USAGE)
+        std.sys.Stdio.eprintln("${USAGE}${MOBILE_USAGE}")
         return 2u8
     }
     let base = std.sys.Fs.read_regular_bounded(args[2], ship_patch.MAX_FILE_BYTES)?
@@ -63,13 +63,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "doctor" { return run_doctor(args) }
+        if args.len() >= 2u64 && (args[1] == "ios" || args[1] == "android") && is_mobile_command(args[0]) {
+            return mobile_command(args)
+        }
         if !args.is_empty() && (args[0] == "--check-update" || args[0] == "--update") {
             return provide { std.os.Libc } { run_cli_update(args) }
         }
         if args.len() == 2u64 && (args[1] == "--help" || args[1] == "-h") {
             let prefix = "zroship ${args[0]} "
             let help = ""
-            for line in USAGE.split("\n") {
+            for line in "${USAGE}${MOBILE_USAGE}".split("\n") {
                 if line.starts_with(prefix) { help.push("$line\n") }
             }
             let more = command_help(args[0])

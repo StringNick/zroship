@@ -1,0 +1,420 @@
+namespace ship_pack
+
+// Mobile artifact installation and launch using xcrun (simctl/devicectl) and adb.
+
+const ADB_BIN: str = "adb"
+const MAX_DEVICE_ID_LEN: u64 = 128u64
+const MAX_ANDROID_ID_LEN: u64 = 255u64
+const MAX_DETAIL_LEN: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub enum MobileDevice {
+    IosSimulator
+    Iphone
+    Android
+}
+
+fn is_valid_device_id(id: str) -> bool {
+    let raw = std.bytes.of_str(id)
+    if raw.is_empty() || raw.len() > MAX_DEVICE_ID_LEN { return false }
+    if !is_ascii_alnum(raw[0]) { return false }
+    for i in 1u64..raw.len() {
+        let b = raw[i]
+        if !is_ascii_alnum(b) && b != 46u8 && b != 95u8 && b != 58u8 && b != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_ios_bundle_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ANDROID_ID_LEN { return false }
+    for seg in id.split(".") {
+        let raw = std.bytes.of_str(seg)
+        if raw.is_empty() { return false }
+        if raw[0] == 45u8 || raw[raw.len() - 1u64] == 45u8 { return false }
+        for i in 0u64..raw.len() {
+            let b = raw[i]
+            if !is_ascii_alnum(b) && b != 45u8 { return false }
+        }
+    }
+    true
+}
+
+fn is_valid_java_segment(seg: str, allow_leading_underscore: bool) -> bool {
+    let raw = std.bytes.of_str(seg)
+    if raw.is_empty() { return false }
+    let first = raw[0]
+    if !is_ascii_alpha(first) && !(allow_leading_underscore && first == 95u8) {
+        return false
+    }
+    for i in 1u64..raw.len() {
+        let b = raw[i]
+        if !is_ascii_alnum(b) && b != 95u8 { return false }
+    }
+    true
+}
+
+fn is_valid_android_activity(activity: str) -> bool {
+    if activity.is_empty() || activity.len() > MAX_ANDROID_ID_LEN { return false }
+    let rest = if activity.starts_with(".") {
+        activity[1u64..activity.len()].clone()
+    } else {
+        activity.clone()
+    }
+    let segs = rest.split(".")
+    let min_segs = if activity.starts_with(".") { 1u64 } else { 2u64 }
+    if segs.len() < min_segs { return false }
+    for seg in segs {
+        if !is_valid_java_segment(seg, true) { return false }
+    }
+    true
+}
+
+fn validate_artifact(artifact: str, expect_app: bool) -> str needs { std.sys.Fs } fails { PackError } {
+    if artifact.is_empty() || has_nul_byte(artifact) {
+        fail pack_err(.Config, "artifact path must be non-empty without NUL bytes")
+    }
+    let trimmed = trim_trailing_slashes(artifact)
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed == "/" {
+        fail pack_err(.Config, "artifact path must refer to a .app directory or .apk file")
+    }
+    let suffix = if expect_app { ".app" } else { ".apk" }
+    let name = path_basename(trimmed)
+    if name.len() <= suffix.len() || !name.ends_with(suffix) {
+        fail pack_err(.Config, "artifact path must end with $suffix: $trimmed")
+    }
+    let resolved = std.sys.Fs.resolve(trimmed) catch {
+        e => { fail io_err("resolve artifact $trimmed", e) }
+    }
+    let st = std.sys.Fs.lstat(resolved) catch {
+        e => { fail io_err("stat artifact $trimmed", e) }
+    }
+    if expect_app && st.kind != .Dir {
+        fail pack_err(.Config, "iOS app bundle must be a directory: $trimmed")
+    }
+    if !expect_app && st.kind != .File {
+        fail pack_err(.Config, "Android APK must be a regular file: $trimmed")
+    }
+    if trimmed.starts_with("-") { "./$trimmed" } else { trimmed }
+}
+
+fn clip_detail(s: str) -> str {
+    let t = s.trim()
+    if t.len() <= MAX_DETAIL_LEN { return t }
+    let end = t.floor_char_boundary(MAX_DETAIL_LEN)
+    "${t[0u64..end]}..."
+}
+
+fn output_detail(out: std.sys.Output) -> str {
+    let err = out.stderr.trim()
+    if !err.is_empty() { return clip_detail(err) }
+    let ok = out.stdout.trim()
+    if !ok.is_empty() { return clip_detail(ok) }
+    "no diagnostic output"
+}
+
+fn device_run_capture(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            fail pack_err(.Process, "$program failed: ${output_detail(output)}")
+        }
+        e => {
+            fail pack_err(.Process, "failed to run $program: $e")
+        }
+    }
+}
+
+fn is_valid_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || has_nul_byte(path) { return false }
+    if !std.path.is_abs_in(std.path.host_flavor(), path) { return false }
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return false } }
+    let st = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => { return false } }
+    st.kind == .Dir
+}
+
+fn resolve_xcrun() -> str needs { std.sys.Env, std.sys.Fs } fails { PackError } {
+    std.sys.which(XCRUN_BIN, .BinaryOnly)
+        ?? fail pack_err(.Process, "xcrun not found on PATH; install Xcode Command Line Tools")
+}
+
+fn resolve_adb() -> str needs { std.sys.Env, std.sys.Fs } fails { PackError } {
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if std.sys.Env.var_non_empty(var) is .Some(raw) {
+            let sdk = trim_trailing_slashes(raw)
+            if is_valid_dir(sdk) {
+                let candidate = std.path.join(sdk, "platform-tools/adb")
+                if std.sys.which(candidate, .BinaryOnly) is .Some(found) {
+                    return found
+                }
+                break
+            }
+        }
+    }
+    std.sys.which(ADB_BIN, .BinaryOnly)
+        ?? fail pack_err(.Process, "adb not found in ANDROID_HOME/ANDROID_SDK_ROOT or on PATH")
+}
+
+fn is_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
+}
+
+fn contains_token(text: str, token: str) -> bool {
+    if token.is_empty() { return false }
+    let offset = 0u64
+    loop {
+        let idx = text.find_from(token, offset) catch { std.NotFound => { return false } }
+        let before_ok = idx == 0u64 || !is_token_char(text.byte(idx - 1u64))
+        let after = idx + token.len()
+        let after_ok = after >= text.len() || !is_token_char(text.byte(after))
+        if before_ok && after_ok { return true }
+        offset = idx + 1u64
+    }
+}
+
+fn has_ios_error_line(text: str) -> bool {
+    for line in text.split("\n") {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.is_empty() { continue }
+        if low.starts_with("error") || low.starts_with("failed") || low.starts_with("unable to") ||
+            low.starts_with("no devices") || low.starts_with("invalid device") ||
+            low.starts_with("an error") || low.contains("error:") ||
+            low.contains("failed to") || low.contains("an error was encountered") ||
+            low.contains("domain=") || low.contains("coredeviceerror") ||
+            low.contains("passcode") {
+            return true
+        }
+    }
+    false
+}
+
+fn verify_simctl_install(out: std.sys.Output) fails { PackError } {
+    if has_ios_error_line(out.stdout) || has_ios_error_line(out.stderr) {
+        fail pack_err(.Process, "xcrun simctl install did not succeed: ${output_detail(out)}")
+    }
+}
+
+fn is_positive_u64_text(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    if raw.is_empty() { return false }
+    let nonzero = false
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if !is_ascii_digit(b) { return false }
+        if b != 48u8 { nonzero = true }
+    }
+    nonzero
+}
+
+fn verify_simctl_launch(out: std.sys.Output, package_id: str) fails { PackError } {
+    if has_ios_error_line(out.stdout) || has_ios_error_line(out.stderr) {
+        fail pack_err(.Process, "xcrun simctl launch did not succeed: ${output_detail(out)}")
+    }
+    let prefix = "$package_id:"
+    for line in out.stdout.split("\n") {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let pid_text = t[prefix.len()..t.len()].trim()
+            if is_positive_u64_text(pid_text) {
+                return
+            }
+        }
+    }
+    fail pack_err(.Process, "xcrun simctl launch did not confirm launch of $package_id: ${output_detail(out)}")
+}
+
+fn verify_devicectl_install(out: std.sys.Output, package_id: str) fails { PackError } {
+    if has_ios_error_line(out.stdout) || has_ios_error_line(out.stderr) {
+        fail pack_err(.Process, "xcrun devicectl install did not succeed: ${output_detail(out)}")
+    }
+    let saw_installed = false
+    for line in out.stdout.split("\n") {
+        let t = line.trim()
+        let low = std.text.ascii_lower_str(t)
+        if low.contains("app installed") {
+            saw_installed = true
+        }
+        if (try low.find("bundleid:")).ok() is .Some(idx) {
+            let colon = idx + 9u64
+            let reported = t[colon..t.len()].trim()
+            if reported != package_id {
+                fail pack_err(.Process, "xcrun devicectl installed unexpected bundle id: $reported")
+            }
+        }
+    }
+    if !saw_installed {
+        fail pack_err(.Process, "xcrun devicectl did not confirm installation: ${output_detail(out)}")
+    }
+}
+
+fn verify_devicectl_launch(out: std.sys.Output, package_id: str) fails { PackError } {
+    if has_ios_error_line(out.stdout) || has_ios_error_line(out.stderr) {
+        fail pack_err(.Process, "xcrun devicectl launch did not succeed: ${output_detail(out)}")
+    }
+    let low = std.text.ascii_lower_str(out.stdout)
+    if !low.contains("launched") || !contains_token(out.stdout, package_id) {
+        fail pack_err(.Process, "xcrun devicectl did not confirm launch of $package_id: ${output_detail(out)}")
+    }
+}
+
+fn has_adb_install_error(text: str) -> bool {
+    for line in text.split("\n") {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.is_empty() { continue }
+        if low.starts_with("failure") || low.starts_with("error") ||
+            low.starts_with("exception") || low.starts_with("adb: ") ||
+            low.starts_with("usage:") || low.contains("failure [") ||
+            low.contains("install_failed") || low.contains("failed to") ||
+            low.contains("error:") || low.contains("exception:") ||
+            low.contains("no devices") || low.contains("unauthorized") ||
+            low.contains("offline") {
+            return true
+        }
+    }
+    false
+}
+
+fn verify_adb_install(out: std.sys.Output) fails { PackError } {
+    if has_adb_install_error(out.stdout) || has_adb_install_error(out.stderr) {
+        fail pack_err(.Process, "adb install failed: ${output_detail(out)}")
+    }
+    for line in out.stdout.split("\n") {
+        if line.trim() == "Success" { return }
+    }
+    fail pack_err(.Process, "adb install did not report Success: ${output_detail(out)}")
+}
+
+fn is_adb_start_error_line(low: str) -> bool {
+    low.starts_with("error") || low.starts_with("exception") ||
+        low.starts_with("failure") || low.starts_with("adb: ") ||
+        low.starts_with("usage:") || low.contains("exception:") ||
+        low.contains("error:") || low.contains("does not exist") ||
+        low.contains("unable to resolve") || low.contains("permission denial") ||
+        low.contains("failed to") || low.contains("failure [") ||
+        low.contains("not found") || low.contains("no devices") ||
+        low.contains("offline") || low.contains("unauthorized")
+}
+
+fn verify_adb_start(out: std.sys.Output) fails { PackError } {
+    for line in out.stderr.split("\n") {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.is_empty() { continue }
+        if is_adb_start_error_line(low) {
+            fail pack_err(.Process, "adb am start failed: ${output_detail(out)}")
+        }
+    }
+    let saw_status_ok = false
+    for line in out.stdout.split("\n") {
+        let t = line.trim()
+        let low = std.text.ascii_lower_str(t)
+        if low.is_empty() { continue }
+        if low.starts_with("status:") {
+            let value = std.text.ascii_lower_str(t[7u64..t.len()].trim())
+            if value != "ok" {
+                fail pack_err(.Process, "adb am start reported status $value: ${output_detail(out)}")
+            }
+            saw_status_ok = true
+            continue
+        }
+        if low.starts_with("starting:") || low.starts_with("activity:") ||
+            low.starts_with("launchstate:") || low.starts_with("totaltime:") ||
+            low.starts_with("waittime:") || low.starts_with("thistime:") ||
+            low.starts_with("warning:") || low == "complete" {
+            continue
+        }
+        if is_adb_start_error_line(low) {
+            fail pack_err(.Process, "adb am start failed: ${output_detail(out)}")
+        }
+    }
+    if !saw_status_ok {
+        fail pack_err(.Process, "adb am start did not report Status: ok: ${output_detail(out)}")
+    }
+}
+
+/// Install and launch a built mobile artifact on an iOS simulator, physical iPhone, or Android device.
+pub fn run_mobile(
+    device: MobileDevice,
+    artifact: str,
+    id: str,
+    package_id: str,
+    activity: str
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    match device {
+        .IosSimulator => {
+            if !activity.is_empty() {
+                fail pack_err(.Config, "activity is only valid for Android")
+            }
+            if !is_valid_ios_bundle_id(package_id) {
+                fail pack_err(.Config, "invalid iOS bundle identifier")
+            }
+            let target = if id.is_empty() { "booted" } else { id.clone() }
+            if !is_valid_device_id(target) {
+                fail pack_err(.Config, "invalid simulator device identifier")
+            }
+            let app = validate_artifact(artifact, true)?
+            let xcrun = resolve_xcrun()?
+            let installed = device_run_capture(xcrun, ["simctl", "install", target.clone(), app])?
+            verify_simctl_install(installed)?
+            let launched = device_run_capture(xcrun, ["simctl", "launch", target, package_id.clone()])?
+            verify_simctl_launch(launched, package_id)?
+        }
+        .Iphone => {
+            if !activity.is_empty() {
+                fail pack_err(.Config, "activity is only valid for Android")
+            }
+            if id.is_empty() {
+                fail pack_err(.Config, "iPhone requires an explicit device identifier")
+            }
+            if !is_valid_device_id(id) {
+                fail pack_err(.Config, "invalid iPhone device identifier")
+            }
+            if !is_valid_ios_bundle_id(package_id) {
+                fail pack_err(.Config, "invalid iOS bundle identifier")
+            }
+            let app = validate_artifact(artifact, true)?
+            let xcrun = resolve_xcrun()?
+            let installed = device_run_capture(xcrun, ["devicectl", "device", "install", "app", "--device", id.clone(), app])?
+            verify_devicectl_install(installed, package_id)?
+            let launched = device_run_capture(xcrun, ["devicectl", "device", "process", "launch", "--device", id.clone(), package_id.clone()])?
+            verify_devicectl_launch(launched, package_id)?
+        }
+        .Android => {
+            if !id.is_empty() && !is_valid_device_id(id) {
+                fail pack_err(.Config, "invalid Android device serial")
+            }
+            if !valid_android_package_id(package_id) {
+                fail pack_err(.Config, "invalid Android package identifier")
+            }
+            if !is_valid_android_activity(activity) {
+                fail pack_err(.Config, "invalid Android activity name")
+            }
+            let apk = validate_artifact(artifact, false)?
+            let adb = resolve_adb()?
+            let install_args: Vec<str> = []
+            let start_args: Vec<str> = []
+            if !id.is_empty() {
+                install_args.push("-s")
+                install_args.push(id.clone())
+                start_args.push("-s")
+                start_args.push(id.clone())
+            }
+            install_args.push("install")
+            install_args.push("-r")
+            install_args.push(apk)
+            let installed = device_run_capture(adb, install_args.view_of())?
+            verify_adb_install(installed)?
+            start_args.push("shell")
+            start_args.push("am")
+            start_args.push("start")
+            start_args.push("-W")
+            start_args.push("-n")
+            start_args.push("$package_id/$activity")
+            let launched = device_run_capture(adb, start_args.view_of())?
+            verify_adb_start(launched)?
+        }
+    }
+}

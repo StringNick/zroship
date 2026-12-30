@@ -1,0 +1,515 @@
+namespace ship_pack
+
+fn ios_plist(bundle_id: str, exe: str, platform: str, pkg_type: str) -> str {
+    let dt = if platform == "iPhoneSimulator" { "iphonesimulator" } else { "iphoneos" }
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>$bundle_id</string>
+      <key>CFBundleName</key><string>Demo</string>
+      <key>CFBundleExecutable</key><string>$exe</string>
+      <key>CFBundlePackageType</key><string>$pkg_type</string>
+      <key>CFBundleShortVersionString</key><string>1.2.3</string>
+      <key>CFBundleVersion</key><string>42</string>
+      <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
+      <key>DTPlatformName</key><string>$dt</string>
+    </dict></plist>
+    """
+}
+
+priv fn ios_profile_plist(team: str, app_id: str, expires: str, cert_b64: str, platform: str, devices: [str], provisions_all: bool, get_task_allow: bool, include_gta: bool, include_kc: bool) -> str {
+    let s = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>Name</key><string>Test Profile</string>
+      <key>ExpirationDate</key><date>$expires</date>
+      <key>Platform</key><array><string>$platform</string></array>
+      <key>TeamIdentifier</key><array><string>$team</string></array>
+      <key>DeveloperCertificates</key><array><data>$cert_b64</data></array>
+    """
+    if !devices.is_empty() {
+        s.push("  <key>ProvisionedDevices</key><array>")
+        for d in devices { s.push("<string>$d</string>") }
+        s.push("</array>\n")
+    }
+    if provisions_all {
+        s.push("  <key>ProvisionsAllDevices</key><true/>\n")
+    }
+    s.push("  <key>Entitlements</key><dict>\n")
+    s.push("    <key>application-identifier</key><string>$app_id</string>\n")
+    s.push("    <key>com.apple.developer.team-identifier</key><string>$team</string>\n")
+    if include_gta {
+        let b = if get_task_allow { "true" } else { "false" }
+        s.push("    <key>get-task-allow</key><$b/>\n")
+    }
+    if include_kc {
+        s.push("    <key>keychain-access-groups</key><array><string>$team.*</string></array>\n")
+    }
+    s.push("  </dict>\n</dict></plist>\n")
+    s
+}
+
+fn compile_macho(src: str, out_path: str, sdk: str, arch: str, min_flag: str) needs { std.sys.Process } fails { PackError } {
+    let clang = run_checked("/usr/bin/xcrun", ["--find", "clang"], "")?.stdout.trim()
+    let args: Vec<str> = ["-arch", arch.clone()]
+    if !sdk.is_empty() {
+        let sdk_path = run_checked("/usr/bin/xcrun", ["--sdk", sdk.clone(), "--show-sdk-path"], "")?.stdout.trim()
+        args.push("-isysroot")
+        args.push(sdk_path)
+    }
+    if !min_flag.is_empty() {
+        args.push(min_flag.clone())
+    }
+    args.push(src.clone())
+    args.push("-o")
+    args.push(out_path.clone())
+    let _ = run_checked(clang, args.view_of(), "")?
+}
+
+fn make_ephemeral_cms_profile(root: str, tag: str, plist_xml: str, cert_pem: str, key_pem: str) -> str needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let plist_path = std.path.join(root, "$tag.plist")
+    let out_prof = std.path.join(root, "$tag.mobileprovision")
+    write_file_create_new(plist_path, std.bytes.of_str(plist_xml).view_of(), 0o600u32)?
+    let _ = run_checked("/usr/bin/openssl", [
+        "cms", "-sign", "-nodetach", "-binary",
+        "-signer", cert_pem.clone(),
+        "-inkey", key_pem.clone(),
+        "-in", plist_path,
+        "-out", out_prof.clone(),
+        "-outform", "DER"
+    ], "")?
+    out_prof
+}
+
+fn assert_config_err<T>(res: Result<T, PackError>) {
+    match res {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert(e.kind == .Config) }
+    }
+}
+
+fn assert_plan_config_err(res: Result<IosPlan, PackError>) {
+    assert_config_err(res)
+}
+
+test "IosInput decodes full and partial JSON with empty defaults" {
+    let full = std.json.decode<IosInput>("{\"app\":\"a.app\",\"binary\":\"b\",\"plist\":\"p\",\"resources\":\"r\",\"identity\":\"id\",\"profile\":\"prof\",\"entitlements\":\"ent\"}")?
+    assert(full.app == "a.app" && full.binary == "b" && full.plist == "p" && full.resources == "r")
+    assert(full.identity == "id" && full.profile == "prof" && full.entitlements == "ent")
+
+    let partial = std.json.decode<IosInput>("{\"binary\":\"build/Demo\",\"plist\":\"Info.plist\"}")?
+    assert(partial.app == "" && partial.binary == "build/Demo" && partial.plist == "Info.plist")
+    assert(partial.resources == "" && partial.identity == "" && partial.profile == "" && partial.entitlements == "")
+}
+
+test "validate_ios_request enforces format, simulator, source, and signing contracts" {
+    let sim_asm = IosInput { binary: "Demo", plist: "Info.plist", resources: "res" }
+    let plan1 = validate_ios_request(sim_asm, .App, "out/Demo.app", true)?
+    assert(plan1.simulator && !plan1.require_distribution)
+
+    let sim_dash = IosInput { app: "in/Demo.app", identity: "-" }
+    assert((try validate_ios_request(sim_dash, .App, "out/Demo.app", true)).is_ok())
+
+    // Simulator rejects profile and non-adhoc identity.
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", profile: "p.mobileprovision" }, .App, "out/Demo.app", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "Apple Development: Test" }, .App, "out/Demo.app", true))
+
+    // IPA rejects simulator mode, ad hoc signing, partial signing fields, and unsigned assembly.
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app" }, .Ipa, "out/Demo.ipa", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "-", profile: "p.mobileprovision" }, .Ipa, "out/Demo.ipa", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "Apple Distribution: Test" }, .Ipa, "out/Demo.ipa", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", profile: "p.mobileprovision" }, .Ipa, "out/Demo.ipa", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", entitlements: "e.plist" }, .Ipa, "out/Demo.ipa", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { binary: "Demo", plist: "Info.plist" }, .Ipa, "out/Demo.ipa", false))
+
+    // Presigned .app is accepted for both device .app and .ipa.
+    assert((try validate_ios_request(IosInput { app: "in/Demo.app" }, .Ipa, "out/Demo.ipa", false)).is_ok())
+    assert((try validate_ios_request(IosInput { app: "in/Demo.app" }, .App, "out/Demo.app", false)).is_ok())
+
+    // Explicit signing requires valid non-flag identity and paired profile.
+    assert((try validate_ios_request(IosInput { binary: "Demo", plist: "Info.plist", identity: "Apple Distribution: Test", profile: "d.mobileprovision" }, .Ipa, "out/Demo.ipa", false)).is_ok())
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "--force", profile: "d.mobileprovision" }, .Ipa, "out/Demo.ipa", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "   ", profile: "d.mobileprovision" }, .Ipa, "out/Demo.ipa", false))
+
+    // Device .app rejects ad hoc and unsigned assembly.
+    assert_plan_config_err(try validate_ios_request(IosInput { binary: "Demo", plist: "Info.plist" }, .App, "out/Demo.app", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", identity: "-", profile: "p.mobileprovision" }, .App, "out/Demo.app", false))
+
+    // Source mutual exclusion and output suffixes.
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", binary: "Demo", plist: "Info.plist" }, .App, "out/Demo.app", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app", resources: "res" }, .App, "out/Demo.app", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.txt" }, .App, "out/Demo.app", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/.app" }, .App, "out/Demo.app", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app" }, .App, "out/Demo.ipa", true))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app" }, .Ipa, "out/Demo.app", false))
+    assert_plan_config_err(try validate_ios_request(IosInput { app: "in/Demo.app" }, .App, "out/Demo.app/", true))
+}
+
+test "pure iOS identifier, timestamp, Mach-O, codesign, and entitlement helpers" {
+    assert(is_bundle_id("com.example.demo-app_1"))
+    assert(!is_bundle_id(""))
+    assert(!is_bundle_id("com..example"))
+    assert(!is_bundle_id(".com.example"))
+    assert(!is_bundle_id("com.example.*"))
+    assert(!is_bundle_id("com/example"))
+
+    assert(is_single_segment("DemoApp"))
+    assert(!is_single_segment("../Demo"))
+    assert(!is_single_segment("sub/Demo"))
+    assert(!is_single_segment("."))
+    assert(!is_single_segment(".."))
+
+    assert(is_utc_iso8601("2099-12-31T23:59:59Z"))
+    assert(!is_utc_iso8601("2099-13-01T00:00:00Z"))
+    assert(!is_utc_iso8601("2099-12-31 23:59:59Z"))
+    assert(!is_utc_iso8601("2099-12-31"))
+
+    assert(fit_app_id("ABCDE12345.com.example.demo", "com.example.demo") == 2u32)
+    assert(fit_app_id("ABCDE12345.com.example.*", "com.example.demo") == 1u32)
+    assert(fit_app_id("ABCDE12345.*", "com.example.demo") == 1u32)
+    assert(fit_app_id("ABCDE12345.com.example*", "com.example.demo") == 0u32)
+    assert(fit_app_id("ABCDE12345.com.other.*", "com.example.demo") == 0u32)
+    assert(fit_app_id("ABCDE12345.com.*.demo", "com.example.demo") == 0u32)
+    assert(fit_app_id("TEAM BAD.com.example.demo", "com.example.demo") == 0u32)
+    assert(fit_app_id("TEAM*.com.example.demo", "com.example.demo") == 0u32)
+
+    assert(safe_path_arg("-Demo.app") == "./-Demo.app")
+    assert(safe_path_arg("Demo.app") == "Demo.app")
+    assert(safe_path_arg("/tmp/Demo.app") == "/tmp/Demo.app")
+
+    assert(!symlink_escapes_bundle("assets/sub", "hello.txt"))
+    assert(!symlink_escapes_bundle("assets/sub", "../other.txt"))
+    assert(!symlink_escapes_bundle("assets/sub", "../../root.txt"))
+    assert(symlink_escapes_bundle("assets/sub", "../../../escape"))
+    assert(symlink_escapes_bundle("", "../escape"))
+    assert(symlink_escapes_bundle("assets", "/etc/passwd"))
+    assert(symlink_escapes_bundle("assets", ""))
+
+    let vtool_fat = "Demo (architecture x86_64):\n  platform IOSSIMULATOR\nDemo (architecture arm64):\n  platform IOSSIMULATOR\n"
+    let plats = parse_vtool_platforms(vtool_fat)
+    assert(plats.len() == 2u64)
+    assert((try check_macho_archs_and_platforms(["x86_64", "arm64"], plats.view_of(), true)).is_ok())
+    assert((try check_macho_archs_and_platforms(["x86_64", "arm64"], plats.view_of(), false)).is_err())
+    assert((try check_macho_archs_and_platforms(["arm64"], ["IOS"], false)).is_ok())
+    assert((try check_macho_archs_and_platforms(["arm64"], ["MACOS"], false)).is_err())
+    assert((try check_macho_archs_and_platforms(["x86_64"], ["IOS"], false)).is_err())
+    assert((try check_macho_archs_and_platforms(["arm64", "x86_64"], ["IOSSIMULATOR"], true)).is_err())
+
+    let cs_adhoc = parse_codesign_display("Identifier=com.example.demo\nCodeDirectory v=20400 flags=0x2(adhoc)\nSignature=adhoc\nTeamIdentifier=not set\nInfo.plist=not bound\n")
+    assert(cs_adhoc.identifier == "com.example.demo" && cs_adhoc.is_adhoc && cs_adhoc.info_plist_not_bound && !cs_adhoc.has_authority)
+
+    let cs_signed = parse_codesign_display("Identifier=com.example.demo\nAuthority=Apple Distribution: Example (ABCDE12345)\nTeamIdentifier=ABCDE12345\nInfo.plist entries=8\nSealed Resources version=2 rules=10 files=3\n")
+    assert(!cs_signed.is_adhoc && cs_signed.has_authority && cs_signed.team_id == "ABCDE12345" && !cs_signed.info_plist_not_bound)
+
+    let prof_ents = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.*\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"keychain-access-groups\":[\"ABCDE12345.*\"],\"aps-environment\":\"production\",\"com.apple.developer.associated-domains\":\"*\",\"com.apple.developer.icloud-container-environment\":[\"Development\",\"Production\"]}", "profile")?
+    let prof = ProvisionProfile {
+        team_id: "ABCDE12345"
+        app_id: "ABCDE12345.com.example.*"
+        expires: "2099-01-01T00:00:00Z"
+        has_provisioned_devices: false
+        platforms: ["iOS"]
+        teams: ["ABCDE12345"]
+        signers: ["00112233445566778899AABBCCDDEEFF00112233"]
+        entitlements: prof_ents
+    }
+    let good_app = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"keychain-access-groups\":[\"ABCDE12345.com.example.demo\"],\"aps-environment\":\"production\",\"com.apple.developer.associated-domains\":[\"applinks:example.com\",\"webcredentials:*.example.com\"],\"com.apple.developer.icloud-container-environment\":\"Production\"}", "app")?
+    assert((try validate_entitlements_against_profile(good_app.view_of(), prof, "com.example.demo", true, "app")).is_ok())
+
+    let bad_wild = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.*\",\"com.apple.developer.team-identifier\":\"ABCDE12345\"}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_wild.view_of(), prof, "com.example.demo", true, "app"))
+
+    let bad_debug = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"get-task-allow\":true}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_debug.view_of(), prof, "com.example.demo", true, "app"))
+
+    let bad_extra = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.security.app-sandbox\":true}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_extra.view_of(), prof, "com.example.demo", true, "app"))
+
+    let bad_kc_team = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"keychain-access-groups\":[\"OTHER99999.com.example.demo\"]}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_kc_team.view_of(), prof, "com.example.demo", true, "app"))
+
+    let bad_kc_wild = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"keychain-access-groups\":[\"ABCDE12345.*\"]}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_kc_wild.view_of(), prof, "com.example.demo", true, "app"))
+
+    // associated-domains must be concrete array entries; iCloud env must be a single allowed string.
+    let bad_ad_wild = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.developer.associated-domains\":[\"*\"]}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_ad_wild.view_of(), prof, "com.example.demo", true, "app"))
+    let bad_ad_str = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.developer.associated-domains\":\"applinks:example.com\"}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_ad_str.view_of(), prof, "com.example.demo", true, "app"))
+    let bad_ad_space = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.developer.associated-domains\":[\"applinks:bad domain\"]}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_ad_space.view_of(), prof, "com.example.demo", true, "app"))
+
+    let bad_icloud_arr = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.developer.icloud-container-environment\":[\"Production\"]}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_icloud_arr.view_of(), prof, "com.example.demo", true, "app"))
+    let bad_icloud_val = parse_entitlements_json("{\"application-identifier\":\"ABCDE12345.com.example.demo\",\"com.apple.developer.team-identifier\":\"ABCDE12345\",\"com.apple.developer.icloud-container-environment\":\"Staging\"}", "app")?
+    assert_config_err(try validate_entitlements_against_profile(bad_icloud_val.view_of(), prof, "com.example.demo", true, "app"))
+    let bad_null = try parse_entitlements_json("{\"application-identifier\":null}", "app")
+    match bad_null {
+        .Ok(_) => { assert(false) }
+        .Err(e) => { assert(e.kind == .Config) }
+    }
+}
+
+test "build_ios assembles, ad hoc signs, preserves resources, enforces no-clobber, and rejects invalid inputs" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let src = std.path.join(root, "main.c")
+            write_file_create_new(src, std.bytes.of_str("int main(void) { return 0; }\n").view_of(), 0o644u32)?
+            let sim_arm = std.path.join(root, "demo_sim_arm64")
+            let sim_x64 = std.path.join(root, "demo_sim_x64")
+            let sim_fat = std.path.join(root, "demo_sim_fat")
+            let dev_arm = std.path.join(root, "demo_dev_arm64")
+            let mac_arm = std.path.join(root, "demo_mac_arm64")
+            compile_macho(src, sim_arm, "iphonesimulator", "arm64", "-mios-simulator-version-min=17.0")?
+            compile_macho(src, sim_x64, "iphonesimulator", "x86_64", "-mios-simulator-version-min=17.0")?
+            let _ = run_checked(LIPO_BIN, ["-create", sim_arm.clone(), sim_x64, "-output", sim_fat.clone()], "")?
+            compile_macho(src, dev_arm, "iphoneos", "arm64", "-miphoneos-version-min=17.0")?
+            compile_macho(src, mac_arm, "macosx", "arm64", "")?
+
+            let sim_plist = std.path.join(root, "SimInfo.plist")
+            let dev_plist = std.path.join(root, "DevInfo.plist")
+            let bad_pkg_plist = std.path.join(root, "BadPkg.plist")
+            let bad_exe_plist = std.path.join(root, "BadExe.plist")
+            write_file_create_new(sim_plist, std.bytes.of_str(ios_plist("com.example.demo", "Demo", "iPhoneSimulator", "APPL")).view_of(), 0o644u32)?
+            write_file_create_new(dev_plist, std.bytes.of_str(ios_plist("com.example.demo", "Demo", "iPhoneOS", "APPL")).view_of(), 0o644u32)?
+            write_file_create_new(bad_pkg_plist, std.bytes.of_str(ios_plist("com.example.demo", "Demo", "iPhoneSimulator", "FMWK")).view_of(), 0o644u32)?
+            write_file_create_new(bad_exe_plist, std.bytes.of_str(ios_plist("com.example.demo", "../Demo", "iPhoneSimulator", "APPL")).view_of(), 0o644u32)?
+
+            let res_dir = std.path.join(root, "res")
+            let nested_res = std.path.join(res_dir, "assets/sub")
+            let pure_bundle = std.path.join(res_dir, "Settings.bundle")
+            std.sys.Fs.make_dir_all(nested_res) catch { e => { fail io_err("mkdir res", e) } }
+            std.sys.Fs.make_dir_all(pure_bundle) catch { e => { fail io_err("mkdir pure bundle", e) } }
+            write_file_create_new(std.path.join(nested_res, "hello.txt"), std.bytes.of_str("hello ios\n").view_of(), 0o644u32)?
+            write_file_create_new(std.path.join(res_dir, "helper.sh"), std.bytes.of_str("#!/bin/sh\nexit 0\n").view_of(), 0o755u32)?
+            std.sys.Fs.symlink("hello.txt", std.path.join(nested_res, "link.txt")) catch { e => { fail io_err("symlink res", e) } }
+            write_file_create_new(std.path.join(pure_bundle, "Root.plist"), std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>\n").view_of(), 0o644u32)?
+
+            // Assemble fat simulator .app with resources (including pure .bundle and symlink) and ad hoc sign.
+            let out_app = std.path.join(root, "DemoSim.app")
+            build_ios(IosInput { binary: sim_fat.clone(), plist: sim_plist.clone(), resources: res_dir.clone() }, .App, out_app, true)?
+            let _ = run_checked(CODESIGN_BIN, ["--verify", "--deep", "--strict", out_app.clone()], "")?
+            let disp = run_checked(CODESIGN_BIN, ["--display", "--verbose=4", out_app.clone()], "")?
+            let cs = parse_codesign_display("${disp.stderr}\n${disp.stdout}")
+            assert(cs.is_adhoc && cs.identifier == "com.example.demo" && !cs.info_plist_not_bound)
+            assert((std.sys.Fs.read_text(std.path.join(out_app, "assets/sub/hello.txt")) catch { std.sys.IoError { kind, path } => { fail pack_err(.Io, "$path: $kind") }, std.Malformed => { fail pack_err(.Io, "invalid utf8") } }) == "hello ios\n")
+            assert((std.sys.Fs.read_link(std.path.join(out_app, "assets/sub/link.txt")) catch { e => { fail io_err("read link", e) } }) == "hello.txt")
+            assert((std.sys.Fs.lstat(std.path.join(out_app, "helper.sh")) catch { e => { fail io_err("stat helper", e) } }).mode & 0o111u16 != 0u16)
+            assert((std.sys.Fs.lstat(std.path.join(out_app, "Settings.bundle/Root.plist")) catch { e => { fail io_err("stat bundle", e) } }).kind == .File)
+
+            // Re-package from prebuilt .app with custom simulator entitlements.
+            let sim_ent = std.path.join(root, "sim.ent.plist")
+            write_file_create_new(sim_ent, std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>get-task-allow</key><true/></dict></plist>\n").view_of(), 0o600u32)?
+            let out_app2 = std.path.join(root, "DemoSim2.app")
+            build_ios(IosInput { app: out_app.clone(), entitlements: sim_ent }, .App, out_app2, true)?
+            let ent_out = run_checked(CODESIGN_BIN, ["-d", "--entitlements", ":-", "--xml", out_app2.clone()], "")?
+            assert(ent_out.stdout.contains("get-task-allow"))
+
+            // No-clobber on existing .app output.
+            let sentinel = std.path.join(out_app, "sentinel.keep")
+            write_file_create_new(sentinel, std.bytes.of_str("keep").view_of(), 0o644u32)?
+            match try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone() }, .App, out_app, true) {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.kind == .OutputExists) }
+            }
+            assert((std.sys.Fs.read_text(sentinel) catch { std.sys.IoError { kind, path } => { fail pack_err(.Io, "$path: $kind") }, std.Malformed => { fail pack_err(.Io, "invalid utf8") } }) == "keep")
+
+            // Platform mismatches and invalid CFBundle* fail closed without creating output.
+            let never = std.path.join(root, "Never.app")
+            assert_config_err(try build_ios(IosInput { binary: mac_arm, plist: sim_plist.clone() }, .App, never, true))
+            assert_config_err(try build_ios(IosInput { binary: dev_arm.clone(), plist: sim_plist.clone() }, .App, never, true))
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: dev_plist.clone() }, .App, never, false))
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: bad_pkg_plist }, .App, never, true))
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: bad_exe_plist }, .App, never, true))
+            ensure_absent(never)?
+
+            // Existing empty directory at output must not be overwritten.
+            let empty_existing = std.path.join(root, "EmptyExisting.app")
+            std.sys.Fs.create_dir_mode(empty_existing, 0o700u32) catch { e => { fail io_err("mkdir empty existing", e) } }
+            match try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone() }, .App, empty_existing, true) {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.kind == .OutputExists) }
+            }
+            assert((std.sys.Fs.list(empty_existing) catch { e => { fail io_err("list empty existing", e) } }).is_empty())
+
+            // External and escaping symlinks fail closed during manual signing.
+            let esc_res = std.path.join(root, "esc_res")
+            std.sys.Fs.make_dir_all(std.path.join(esc_res, "sub")) catch { e => { fail io_err("mkdir esc_res", e) } }
+            std.sys.Fs.symlink("../../escape.txt", std.path.join(esc_res, "sub/out.txt")) catch { e => { fail io_err("symlink esc", e) } }
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: esc_res }, .App, never, true))
+
+            let abs_res = std.path.join(root, "abs_res")
+            std.sys.Fs.make_dir_all(abs_res) catch { e => { fail io_err("mkdir abs_res", e) } }
+            std.sys.Fs.symlink("/etc/hosts", std.path.join(abs_res, "hosts")) catch { e => { fail io_err("symlink abs", e) } }
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: abs_res }, .App, never, true))
+
+            // Resource collision with Info.plist fails closed.
+            let col_res = std.path.join(root, "col_res")
+            std.sys.Fs.make_dir_all(col_res) catch { e => { fail io_err("mkdir col", e) } }
+            write_file_create_new(std.path.join(col_res, "info.plist"), std.bytes.of_str("x").view_of(), 0o644u32)?
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: col_res }, .App, never, true))
+
+            // Nested code signing (.framework, .appex, .dylib, Mach-O renamed to .dat, executable .bundle) fails closed.
+            let nest_fw = std.path.join(root, "nest_fw")
+            std.sys.Fs.make_dir_all(std.path.join(nest_fw, "Foo.framework")) catch { e => { fail io_err("mkdir fw", e) } }
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: nest_fw }, .App, never, true))
+
+            let nest_ext = std.path.join(root, "nest_ext")
+            std.sys.Fs.make_dir_all(std.path.join(nest_ext, "Widget.appex")) catch { e => { fail io_err("mkdir ext", e) } }
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: nest_ext }, .App, never, true))
+
+            let nest_dylib = std.path.join(root, "nest_dylib")
+            std.sys.Fs.make_dir_all(nest_dylib) catch { e => { fail io_err("mkdir dylib", e) } }
+            write_file_create_new(std.path.join(nest_dylib, "libx.dylib"), std.bytes.of_str("not empty").view_of(), 0o644u32)?
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: nest_dylib }, .App, never, true))
+
+            let nest_macho = std.path.join(root, "nest_macho")
+            std.sys.Fs.make_dir_all(nest_macho) catch { e => { fail io_err("mkdir macho", e) } }
+            copy_file_no_clobber(sim_arm, std.path.join(nest_macho, "payload.dat"), 0o644u32)?
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: nest_macho }, .App, never, true))
+
+            let nest_bundle = std.path.join(root, "nest_bundle")
+            std.sys.Fs.make_dir_all(std.path.join(nest_bundle, "Code.bundle")) catch { e => { fail io_err("mkdir code bundle", e) } }
+            write_file_create_new(std.path.join(nest_bundle, "Code.bundle/Info.plist"), std.bytes.of_str(ios_plist("com.example.code", "Code", "iPhoneSimulator", "BNDL")).view_of(), 0o644u32)?
+            assert_config_err(try build_ios(IosInput { binary: sim_arm.clone(), plist: sim_plist.clone(), resources: nest_bundle }, .App, never, true))
+
+            // Ad hoc device .app cannot satisfy device .app or distribution .ipa.
+            let dev_adhoc = std.path.join(root, "DevAdHoc.app")
+            std.sys.Fs.make_dir_all(dev_adhoc) catch { e => { fail io_err("mkdir dev adhoc", e) } }
+            copy_file_no_clobber(dev_arm, std.path.join(dev_adhoc, "Demo"), 0o755u32)?
+            copy_file_no_clobber(dev_plist, std.path.join(dev_adhoc, "Info.plist"), 0o644u32)?
+            let _ = run_checked(CODESIGN_BIN, ["--force", "--sign", "-", dev_adhoc.clone()], "")?
+            let never_ipa = std.path.join(root, "Never.ipa")
+            assert_config_err(try build_ios(IosInput { app: dev_adhoc.clone() }, .App, never, false))
+            assert_config_err(try build_ios(IosInput { app: dev_adhoc }, .Ipa, never_ipa, false))
+            ensure_absent(never_ipa)?
+
+            // Verify IPA archive helper preserves Payload/<app> layout, symlinks, signatures, and no-clobber.
+            let out_ipa = std.path.join(root, "TestLayout.ipa")
+            package_ipa(out_app2, root, out_ipa)?
+            let listing = run_checked(UNZIP_BIN, ["-Z1", out_ipa.clone()], "")?.stdout
+            assert(listing.contains("Payload/DemoSim2.app/Info.plist"))
+            assert(listing.contains("Payload/DemoSim2.app/assets/sub/link.txt"))
+            let extracted = std.path.join(root, "ipa_extracted")
+            std.sys.Fs.make_dir_all(extracted) catch { e => { fail io_err("mkdir extracted", e) } }
+            let _ = run_checked(UNZIP_BIN, ["-q", out_ipa.clone(), "-d", extracted.clone()], "")?
+            assert((std.sys.Fs.read_link(std.path.join(extracted, "Payload/DemoSim2.app/assets/sub/link.txt")) catch { e => { fail io_err("read extracted link", e) } }) == "hello.txt")
+            let _ = run_checked(CODESIGN_BIN, ["--verify", "--deep", "--strict", std.path.join(extracted, "Payload/DemoSim2.app")], "")?
+            match try package_ipa(out_app2, root, out_ipa) {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.kind == .OutputExists) }
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
+
+test "provisioning profile CMS validation distinguishes distribution, enterprise, development, ad hoc, and expired profiles" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let key_pem = std.path.join(root, "key.pem")
+            let cert_pem = std.path.join(root, "cert.pem")
+            let cert_der = std.path.join(root, "cert.der")
+            let _ = run_checked("/usr/bin/openssl", [
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", key_pem.clone(), "-out", cert_pem.clone(),
+                "-days", "2", "-subj", "/CN=Ephemeral Test Cert"
+            ], "")?
+            let _ = run_checked("/usr/bin/openssl", ["x509", "-in", cert_pem.clone(), "-outform", "DER", "-out", cert_der.clone()], "")?
+            let der_bytes = std.sys.Fs.read(cert_der) catch { e => { fail io_err("read cert der", e) } }
+            let cert_sha1 = sha1_upper_of_der(der_bytes.view_of())
+            let cert_b64 = std.enc.base64_str(der_bytes.view_of(), .Standard)
+
+            let appstore_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.*", "2099-06-01T00:00:00Z", cert_b64, "iOS", [], false, false, false, true)
+            let rich_as_xml = appstore_xml.replace(
+                "<key>keychain-access-groups</key><array><string>ABCDE12345.*</string></array>",
+                "<key>keychain-access-groups</key><array><string>ABCDE12345.*</string></array>\n    <key>aps-environment</key><string>production</string>\n    <key>com.apple.developer.associated-domains</key><string>*</string>\n    <key>com.apple.developer.icloud-container-environment</key><array><string>Development</string><string>Production</string></array>"
+            )
+            let appstore_prof = make_ephemeral_cms_profile(root, "appstore", rich_as_xml, cert_pem, key_pem)?
+            let parsed_as = decode_and_validate_profile(appstore_prof, std.path.join(root, "as.plist"), "com.example.demo", true)?
+            assert(parsed_as.team_id == "ABCDE12345" && parsed_as.signers.contains(cert_sha1) && !parsed_as.has_provisioned_devices)
+
+            // Derived entitlements must be minimal (no copied capabilities or wildcards).
+            let derived = std.path.join(root, "derived.ent.plist")
+            derive_entitlements_file(parsed_as, "com.example.demo", derived)?
+            let derived_ents = read_entitlements_plist(derived, "derived")?
+            assert(derived_ents.len() == 2u64)
+            assert(ent_find(derived_ents.view_of(), "application-identifier").is_some())
+            assert(ent_find(derived_ents.view_of(), "com.apple.developer.team-identifier").is_some())
+            assert(ent_find(derived_ents.view_of(), "keychain-access-groups").is_none())
+            assert(ent_find(derived_ents.view_of(), "aps-environment").is_none())
+            assert(ent_find(derived_ents.view_of(), "com.apple.developer.associated-domains").is_none())
+            assert(ent_find(derived_ents.view_of(), "com.apple.developer.icloud-container-environment").is_none())
+            validate_entitlements_against_profile(derived_ents.view_of(), parsed_as, "com.example.demo", true, "derived")?
+
+            // Leading-'-' relative path operands are prefixed with './' so Apple tools do not parse them as flags.
+            let dash_plist = std.path.join(root, "-dash.plist")
+            write_file_create_new(dash_plist, std.bytes.of_str(ios_plist("com.example.demo", "Demo", "iPhoneSimulator", "APPL")).view_of(), 0o644u32)?
+            let _ = run_checked(PLUTIL_BIN, ["-lint", "-s", safe_path_arg("-dash.plist")], root)?
+
+            // Non-JSON entitlements (<data>) fail closed with an actionable Config error.
+            let non_json_ent = std.path.join(root, "non_json.ent.plist")
+            write_file_create_new(non_json_ent, std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>blob</key><data>AQID</data></dict></plist>\n").view_of(), 0o600u32)?
+            match try read_entitlements_plist(non_json_ent, "entitlements") {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.kind == .Config && e.message.contains("non-JSON")) }
+            }
+            let non_json_prof_xml = appstore_xml.replace(
+                "<key>keychain-access-groups</key><array><string>ABCDE12345.*</string></array>",
+                "<key>blob</key><data>AQID</data>"
+            )
+            let non_json_prof = make_ephemeral_cms_profile(root, "nonjson", non_json_prof_xml, cert_pem, key_pem)?
+            match try decode_and_validate_profile(non_json_prof, std.path.join(root, "nj.plist"), "com.example.demo", true) {
+                .Ok(_) => { assert(false) }
+                .Err(e) => { assert(e.kind == .Config && e.message.contains("non-JSON")) }
+            }
+
+            let ent_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iOS", [], true, false, true, false)
+            let ent_prof = make_ephemeral_cms_profile(root, "enterprise", ent_xml, cert_pem, key_pem)?
+            assert((try decode_and_validate_profile(ent_prof, std.path.join(root, "ent.plist"), "com.example.demo", true)).is_ok())
+
+            // Development profile: allowed for local device .app, rejected for IPA.
+            let dev_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iOS", ["00008110-0011223344556677"], false, true, true, false)
+            let dev_prof = make_ephemeral_cms_profile(root, "dev", dev_xml, cert_pem, key_pem)?
+            assert((try decode_and_validate_profile(dev_prof, std.path.join(root, "dev1.plist"), "com.example.demo", false)).is_ok())
+            assert_config_err(try decode_and_validate_profile(dev_prof, std.path.join(root, "dev2.plist"), "com.example.demo", true))
+
+            // Ad hoc device-list profile: allowed for local device .app, rejected for IPA.
+            let adhoc_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iOS", ["00008110-0011223344556677"], false, false, true, false)
+            let adhoc_prof = make_ephemeral_cms_profile(root, "adhoc", adhoc_xml, cert_pem, key_pem)?
+            assert((try decode_and_validate_profile(adhoc_prof, std.path.join(root, "ah1.plist"), "com.example.demo", false)).is_ok())
+            assert_config_err(try decode_and_validate_profile(adhoc_prof, std.path.join(root, "ah2.plist"), "com.example.demo", true))
+
+            // Expired, wrong bundle id, simulator platform, and non-CMS plist all fail.
+            let exp_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.example.demo", "2020-01-01T00:00:00Z", cert_b64, "iOS", [], false, false, false, false)
+            let exp_prof = make_ephemeral_cms_profile(root, "expired", exp_xml, cert_pem, key_pem)?
+            assert_config_err(try decode_and_validate_profile(exp_prof, std.path.join(root, "exp.plist"), "com.example.demo", false))
+
+            let bad_team_fmt_xml = ios_profile_plist("TEAM BAD", "TEAM BAD.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iOS", [], false, false, false, false)
+            let bad_team_fmt_prof = make_ephemeral_cms_profile(root, "badteamfmt", bad_team_fmt_xml, cert_pem, key_pem)?
+            assert_config_err(try decode_and_validate_profile(bad_team_fmt_prof, std.path.join(root, "btf.plist"), "com.example.demo", false))
+            let bad_team_xml = ios_profile_plist("TEAMAAA111", "OTHER99999.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iOS", [], false, false, false, false)
+            let bad_team_prof = make_ephemeral_cms_profile(root, "badteam", bad_team_xml, cert_pem, key_pem)?
+            assert_config_err(try decode_and_validate_profile(bad_team_prof, std.path.join(root, "bt.plist"), "com.example.demo", false))
+            let wrong_id_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.other.app", "2099-06-01T00:00:00Z", cert_b64, "iOS", [], false, false, false, false)
+            let wrong_id_prof = make_ephemeral_cms_profile(root, "wrongid", wrong_id_xml, cert_pem, key_pem)?
+            assert_config_err(try decode_and_validate_profile(wrong_id_prof, std.path.join(root, "wi.plist"), "com.example.demo", true))
+
+            let sim_xml = ios_profile_plist("ABCDE12345", "ABCDE12345.com.example.demo", "2099-06-01T00:00:00Z", cert_b64, "iPhoneSimulator", [], false, false, false, false)
+            let sim_prof = make_ephemeral_cms_profile(root, "simprof", sim_xml, cert_pem, key_pem)?
+            assert_config_err(try decode_and_validate_profile(sim_prof, std.path.join(root, "sp.plist"), "com.example.demo", false))
+
+            let raw_xml_prof = std.path.join(root, "plain.mobileprovision")
+            write_file_create_new(raw_xml_prof, std.bytes.of_str(appstore_xml).view_of(), 0o600u32)?
+            assert_config_err(try decode_and_validate_profile(raw_xml_prof, std.path.join(root, "raw.plist"), "com.example.demo", true))
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}

@@ -1,0 +1,1369 @@
+namespace ship_pack
+
+// Framework-neutral iOS .app bundle assembly, validation, signing, and IPA packaging using Apple tools.
+
+const PLUTIL_BIN: str = "/usr/bin/plutil"
+const SECURITY_BIN: str = "/usr/bin/security"
+const CODESIGN_BIN: str = "/usr/bin/codesign"
+const LIPO_BIN: str = "/usr/bin/lipo"
+const VTOOL_BIN: str = "/usr/bin/vtool"
+const DITTO_BIN: str = "/usr/bin/ditto"
+const ZIP_BIN: str = "/usr/bin/zip"
+const UNZIP_BIN: str = "/usr/bin/unzip"
+const DATE_BIN: str = "/bin/date"
+
+/// Inputs for iOS .app assembly and signed IPA packaging. All relative paths resolve against cwd.
+@derive(Eq, Show, std.Json)
+pub struct IosInput {
+    pub app: str = ""
+    pub binary: str = ""
+    pub plist: str = ""
+    pub resources: str = ""
+    pub identity: str = ""
+    pub profile: str = ""
+    pub entitlements: str = ""
+}
+
+/// Output artifact format produced by `build_ios`.
+@derive(Copy, Eq, Show)
+pub enum IosFormat {
+    App
+    Ipa
+}
+
+enum IosSource {
+    AppDir { path: str }
+    Assemble { binary: str, plist: str, resources: str }
+}
+
+enum IosSignMode {
+    SimulatorAdHoc { entitlements: str }
+    Explicit { identity: str, profile: str, entitlements: str }
+    PreserveExisting
+}
+
+struct IosPlan {
+    source: IosSource
+    sign_mode: IosSignMode
+    require_distribution: bool
+    simulator: bool
+    format: IosFormat
+}
+
+struct ToolOutput {
+    exit_code: i32
+    stdout: str
+    stderr: str
+}
+
+struct IosInfoPlist {
+    bundle_id: str
+    executable: str
+}
+
+@derive(Copy, Eq, Show)
+enum EntValKind {
+    Bool
+    Str
+    StrArray
+    Other
+}
+
+struct EntEntry {
+    key: str
+    kind: EntValKind
+    bool_val: bool
+    str_val: str
+    list_val: Vec<str>
+    raw_json: str
+}
+
+struct ProvisionProfile {
+    team_id: str
+    app_id: str
+    expires: str
+    has_provisioned_devices: bool
+    platforms: Vec<str>
+    teams: Vec<str>
+    signers: Vec<str>
+    entitlements: Vec<EntEntry>
+}
+
+struct CodesignInfo {
+    identifier: str
+    team_id: str
+    is_adhoc: bool
+    info_plist_not_bound: bool
+    sealed_resources_none: bool
+    has_authority: bool
+}
+
+fn has_nul_byte(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+fn has_ctrl_char(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        if b[i] < 0x20u8 || b[i] == 0x7fu8 { return true }
+    }
+    false
+}
+
+fn is_bundle_id(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 || b.len() > 255u64 { return false }
+    if b[0] == 0x2eu8 || b[0] == 0x2du8 || b[b.len() - 1u64] == 0x2eu8 { return false }
+    let prev_dot = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 0x41u8 && c <= 0x5au8) ||
+                 (c >= 0x61u8 && c <= 0x7au8) ||
+                 (c >= 0x30u8 && c <= 0x39u8) ||
+                 c == 0x2eu8 || c == 0x5fu8 || c == 0x2du8
+        if !ok { return false }
+        if c == 0x2eu8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+fn is_single_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || has_ctrl_char(s) { return false }
+    !s.contains("/") && !s.contains("\\")
+}
+
+fn is_non_empty_text(s: str) -> bool {
+    !s.trim().is_empty() && !has_ctrl_char(s)
+}
+
+fn is_ascii_digits(s: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = s.byte(i)
+        if c < 0x30u8 || c > 0x39u8 { return false }
+    }
+    true
+}
+
+fn is_utc_iso8601(s: str) -> bool {
+    if s.len() != 20u64 { return false }
+    if s.byte(4u64) != 0x2du8 || s.byte(7u64) != 0x2du8 || s.byte(10u64) != 0x54u8 ||
+       s.byte(13u64) != 0x3au8 || s.byte(16u64) != 0x3au8 || s.byte(19u64) != 0x5au8 {
+        return false
+    }
+    if !is_ascii_digits(s, 0u64, 4u64) || !is_ascii_digits(s, 5u64, 7u64) ||
+       !is_ascii_digits(s, 8u64, 10u64) || !is_ascii_digits(s, 11u64, 13u64) ||
+       !is_ascii_digits(s, 14u64, 16u64) || !is_ascii_digits(s, 17u64, 19u64) {
+        return false
+    }
+    let month = std.num.parse_u64(s[5u64..7u64]) ?? 0u64
+    let day = std.num.parse_u64(s[8u64..10u64]) ?? 0u64
+    let hour = std.num.parse_u64(s[11u64..13u64]) ?? 99u64
+    let minute = std.num.parse_u64(s[14u64..16u64]) ?? 99u64
+    let second = std.num.parse_u64(s[17u64..19u64]) ?? 99u64
+    month >= 1u64 && month <= 12u64 && day >= 1u64 && day <= 31u64 &&
+        hour <= 23u64 && minute <= 59u64 && second <= 59u64
+}
+
+fn safe_path_arg(path: str) -> str {
+    if path.starts_with("-") { "./$path" } else { path.clone() }
+}
+
+fn is_team_id(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 || b.len() > 32u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 0x41u8 && c <= 0x5au8) ||
+                 (c >= 0x61u8 && c <= 0x7au8) ||
+                 (c >= 0x30u8 && c <= 0x39u8)
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_valid_app_id_pattern(rest: str) -> bool {
+    if rest == "*" { return true }
+    if rest.ends_with(".*") {
+        return is_bundle_id(rest[0u64..(rest.len() - 2u64)])
+    }
+    is_bundle_id(rest)
+}
+
+fn is_concrete_entitlement_token(s: str) -> bool {
+    !s.is_empty() && s != "*" && !has_ctrl_char(s) && s.trim() == s && !s.contains(" ") && !s.contains("\t")
+}
+
+fn symlink_escapes_bundle(rel_parent: str, target: str) -> bool {
+    if target.is_empty() || has_nul_byte(target) || target.starts_with("/") { return true }
+    let depth = 0u64
+    if !rel_parent.is_empty() {
+        for seg in rel_parent.split("/") {
+            if !seg.is_empty() && seg != "." { depth += 1u64 }
+        }
+    }
+    for seg in target.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if depth == 0u64 { return true }
+            depth -= 1u64
+        } else {
+            depth += 1u64
+        }
+    }
+    false
+}
+
+fn split_team_app_id(full: str) -> Option<(str, str)> {
+    let dot: Option<u64> = .None
+    let b = std.bytes.of_str(full)
+    for i in 0u64..b.len() {
+        if b[i] == 0x2eu8 { dot = .Some(i); break }
+    }
+    let .Some(idx) = dot else { return .None }
+    if idx == 0u64 || idx + 1u64 >= full.len() { return .None }
+    let team = full[0u64..idx].clone()
+    let rest = full[(idx + 1u64)..full.len()].clone()
+    if !is_team_id(team) || !is_valid_app_id_pattern(rest) { return .None }
+    .Some((team, rest))
+}
+
+fn fit_app_id(pattern: str, bundle_id: str) -> u32 {
+    if !is_bundle_id(bundle_id) { return 0u32 }
+    let .Some((_, rest)) = split_team_app_id(pattern) else { return 0u32 }
+    if rest == bundle_id { return 2u32 }
+    if rest == "*" { return 1u32 }
+    if rest.ends_with(".*") {
+        let prefix = rest[0u64..(rest.len() - 1u64)].clone()
+        if bundle_id.starts_with(prefix) { return 1u32 }
+    }
+    0u32
+}
+
+fn value_matches_pattern(pattern: str, value: str) -> bool {
+    if pattern == "*" || pattern == value { return true }
+    if pattern.ends_with("*") {
+        let prefix = pattern[0u64..(pattern.len() - 1u64)].clone()
+        return !prefix.contains("*") && value.starts_with(prefix)
+    }
+    false
+}
+
+fn is_valid_identity_arg(identity: str) -> bool {
+    let trimmed = identity.trim()
+    !trimmed.is_empty() && trimmed != "-" && !trimmed.starts_with("-") && !has_ctrl_char(identity)
+}
+
+fn validate_ios_request(c: IosInput, format: IosFormat, output: str, simulator: bool) -> IosPlan fails { PackError } {
+    let suffix = match format { .App => ".app", .Ipa => ".ipa" }
+    validate_output_suffix(output, suffix)?
+    if format is .Ipa && simulator {
+        fail pack_err(.Config, "IPA output requires a real iOS device distribution build, not simulator mode")
+    }
+    if has_nul_byte(c.app) || has_nul_byte(c.binary) || has_nul_byte(c.plist) ||
+       has_nul_byte(c.resources) || has_nul_byte(c.identity) || has_nul_byte(c.profile) ||
+       has_nul_byte(c.entitlements) {
+        fail pack_err(.Config, "iOS input fields must not contain NUL bytes")
+    }
+
+    let source = if !c.app.is_empty() {
+        if !c.binary.is_empty() || !c.plist.is_empty() || !c.resources.is_empty() {
+            fail pack_err(.Config, "specify either app or binary/plist/resources, not both")
+        }
+        let app_path = trim_trailing_slashes(c.app)
+        if app_path.is_empty() || app_path == "." || app_path == ".." || app_path == "/" {
+            fail pack_err(.Config, "app path must be a non-empty .app bundle path")
+        }
+        let app_name = path_basename(app_path)
+        if app_name.len() <= 4u64 || !app_name.ends_with(".app") {
+            fail pack_err(.Config, "app bundle path must end with .app: $app_path")
+        }
+        IosSource.AppDir { path: app_path }
+    } else {
+        if c.binary.is_empty() || c.plist.is_empty() {
+            fail pack_err(.Config, "provide either a prebuilt app directory or both binary and plist paths")
+        }
+        let resources = if c.resources.is_empty() { "" } else { trim_trailing_slashes(c.resources) }
+        IosSource.Assemble { binary: c.binary.clone(), plist: c.plist.clone(), resources: resources }
+    }
+
+    let sign_mode = if simulator {
+        if !c.profile.is_empty() {
+            fail pack_err(.Config, "simulator builds do not accept a provisioning profile")
+        }
+        if !c.identity.is_empty() && c.identity.trim() != "-" {
+            fail pack_err(.Config, "simulator builds only allow ad hoc signing (omit identity or pass '-')")
+        }
+        IosSignMode.SimulatorAdHoc { entitlements: c.entitlements.clone() }
+    } else {
+        if c.identity.trim() == "-" {
+            fail pack_err(.Config, "ad hoc signing is only allowed for simulator .app builds with simulator enabled")
+        }
+        if c.identity.is_empty() != c.profile.is_empty() {
+            fail pack_err(.Config, "identity and profile must be provided together")
+        }
+        if c.identity.is_empty() {
+            if !c.entitlements.is_empty() {
+                fail pack_err(.Config, "entitlements require identity and profile")
+            }
+            if source is .Assemble {
+                fail pack_err(.Config, "device builds without identity and profile require a presigned .app bundle")
+            }
+            IosSignMode.PreserveExisting
+        } else {
+            if !is_valid_identity_arg(c.identity) {
+                fail pack_err(.Config, "invalid signing identity")
+            }
+            IosSignMode.Explicit { identity: c.identity.clone(), profile: c.profile.clone(), entitlements: c.entitlements.clone() }
+        }
+    }
+
+    IosPlan {
+        source: source
+        sign_mode: sign_mode
+        require_distribution: format is .Ipa
+        simulator: simulator
+        format: format
+    }
+}
+
+fn run_capture(program: str, args: [str], cwd: str) -> ToolOutput needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => { fail pack_err(.Process, "failed to spawn $program: $e") }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => { fail pack_err(.Process, "failed waiting for $program: $e") }
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -number.to_i32()
+        .Unknown => -1i32
+    }
+    ToolOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+}
+
+fn tool_detail(res: ToolOutput) -> str {
+    if !res.stderr.trim().is_empty() { res.stderr.trim() } else { res.stdout.trim() }
+}
+
+fn run_checked(program: str, args: [str], cwd: str) -> ToolOutput needs { std.sys.Process } fails { PackError } {
+    let res = run_capture(program, args, cwd)?
+    if res.exit_code != 0i32 {
+        fail pack_err(.Process, "$program failed: ${tool_detail(res)}")
+    }
+    res
+}
+
+fn require_regular_file(path: str, label: str) needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => { fail io_err("stat $label $path", e) }
+    }
+    if st.kind != .File {
+        fail pack_err(.Config, "$label must be a regular file: $path")
+    }
+}
+
+fn require_dir(path: str, label: str) needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => { fail io_err("stat $label $path", e) }
+    }
+    if st.kind != .Dir {
+        fail pack_err(.Config, "$label must be a directory: $path")
+    }
+}
+
+fn ensure_not_inside(output: str, dir_path: str, label: str) needs { std.sys.Fs } fails { PackError } {
+    let dir_real = std.sys.Fs.resolve(dir_path) catch { e => { fail io_err("resolve $label", e) } }
+    let out_real = std.sys.Fs.resolve(output) catch { e => { fail io_err("resolve output", e) } }
+    let dir_l = std.text.ascii_lower_str(trim_trailing_slashes(dir_real))
+    let out_l = std.text.ascii_lower_str(out_real)
+    if out_l == dir_l || out_l.starts_with("$dir_l/") {
+        fail pack_err(.Config, "output must be outside $label: $output")
+    }
+}
+
+fn plutil_lint(path: str, label: str) needs { std.sys.Process } fails { PackError } {
+    let res = run_capture(PLUTIL_BIN, ["-lint", "-s", safe_path_arg(path)], "")?
+    if res.exit_code != 0i32 {
+        fail pack_err(.Config, "invalid $label plist ($path): ${tool_detail(res)}")
+    }
+}
+
+fn strip_one_newline(s: str) -> str {
+    if s.ends_with("\n") { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+}
+
+fn plutil_optional_raw(path: str, key: str, expected_type: str) -> Option<str> needs { std.sys.Process } fails { PackError } {
+    let res = run_capture(PLUTIL_BIN, ["-extract", key.clone(), "raw", "-expect", expected_type.clone(), "-o", "-", safe_path_arg(path)], "")?
+    if res.exit_code == 0i32 {
+        return .Some(strip_one_newline(res.stdout))
+    }
+    let detail = tool_detail(res)
+    if detail.contains("No value at that key path") {
+        return .None
+    }
+    fail pack_err(.Config, "cannot extract plist key '$key' ($expected_type) from $path: $detail")
+}
+
+fn plutil_required_string(path: str, key: str, label: str) -> str needs { std.sys.Process } fails { PackError } {
+    match plutil_optional_raw(path, key, "string")? {
+        .Some(v) => v
+        .None => { fail pack_err(.Config, "$label is missing required key '$key'") }
+    }
+}
+
+fn plutil_optional_bool(path: str, key: str) -> Option<bool> needs { std.sys.Process } fails { PackError } {
+    match plutil_optional_raw(path, key, "bool")? {
+        .Some(v) => {
+            if v == "true" { .Some(true) }
+            else if v == "false" { .Some(false) }
+            else { fail pack_err(.Config, "plist key '$key' must be a boolean, got: $v") }
+        }
+        .None => .None
+    }
+}
+
+fn plutil_optional_json(path: str, key: str) -> Option<str> needs { std.sys.Process } fails { PackError } {
+    let res = run_capture(PLUTIL_BIN, ["-extract", key.clone(), "json", "-o", "-", safe_path_arg(path)], "")?
+    if res.exit_code == 0i32 {
+        return .Some(res.stdout)
+    }
+    let detail = tool_detail(res)
+    if detail.contains("No value at that key path") {
+        return .None
+    }
+    if detail.contains("Invalid object in plist for JSON format") {
+        fail pack_err(.Config, "plist key '$key' in $path contains unsupported non-JSON values (such as <data> or <date>); remove unsupported values or supply JSON-compatible entitlements")
+    }
+    fail pack_err(.Config, "cannot extract plist key '$key' from $path: $detail")
+}
+
+fn plutil_required_json(path: str, key: str, label: str) -> str needs { std.sys.Process } fails { PackError } {
+    match plutil_optional_json(path, key)? {
+        .Some(v) => v
+        .None => { fail pack_err(.Config, "$label is missing required key '$key'") }
+    }
+}
+
+fn json_str_array(text: str, ctx: str) -> Vec<str> fails { PackError } {
+    let out: Vec<str> = []
+    let raw = std.bytes.of_str(text)
+    if raw.is_empty() { fail pack_err(.Config, "$ctx must be an array of strings") }
+    try {
+        let cur = std.json.Cursor.new(raw.view_of())
+        if cur.kind()? != .Array { fail pack_err(.Config, "$ctx must be an array of strings") }
+        while cur.next_elem()? is .Some(elem) {
+            if elem.kind()? != .Str { fail pack_err(.Config, "$ctx must contain only strings") }
+            out.push(elem.as_str()?)
+        }
+    } catch {
+        std.json.Bad { .. } => { fail pack_err(.Config, "$ctx must be an array of strings") }
+        e => { fail e }
+    }
+    out
+}
+
+fn parse_info_plist(path: str, simulator: bool) -> IosInfoPlist needs { std.sys.Process } fails { PackError } {
+    plutil_lint(path, "Info.plist")?
+    let bundle_id = plutil_required_string(path, "CFBundleIdentifier", "Info.plist")?
+    if !is_bundle_id(bundle_id) {
+        fail pack_err(.Config, "invalid CFBundleIdentifier: $bundle_id")
+    }
+    let exe = plutil_required_string(path, "CFBundleExecutable", "Info.plist")?
+    if !is_single_segment(exe) {
+        fail pack_err(.Config, "invalid CFBundleExecutable: $exe")
+    }
+    let name = plutil_required_string(path, "CFBundleName", "Info.plist")?
+    if !is_non_empty_text(name) {
+        fail pack_err(.Config, "CFBundleName must be non-empty")
+    }
+    let pkg_type = plutil_required_string(path, "CFBundlePackageType", "Info.plist")?
+    if pkg_type != "APPL" {
+        fail pack_err(.Config, "CFBundlePackageType must be APPL, got: $pkg_type")
+    }
+    let short_ver = plutil_required_string(path, "CFBundleShortVersionString", "Info.plist")?
+    if !is_non_empty_text(short_ver) {
+        fail pack_err(.Config, "CFBundleShortVersionString must be non-empty")
+    }
+    let build_ver = plutil_required_string(path, "CFBundleVersion", "Info.plist")?
+    if !is_non_empty_text(build_ver) {
+        fail pack_err(.Config, "CFBundleVersion must be non-empty")
+    }
+
+    let expected_platform = if simulator { "iPhoneSimulator" } else { "iPhoneOS" }
+    let platforms = json_str_array(plutil_required_json(path, "CFBundleSupportedPlatforms", "Info.plist")?, "CFBundleSupportedPlatforms")?
+    if platforms.is_empty() {
+        fail pack_err(.Config, "CFBundleSupportedPlatforms must contain $expected_platform")
+    }
+    for p in platforms {
+        if p != expected_platform {
+            fail pack_err(.Config, "CFBundleSupportedPlatforms must be [$expected_platform], got entry: $p")
+        }
+    }
+
+    if plutil_optional_raw(path, "DTPlatformName", "string")? is .Some(dt_name) {
+        let expected_dt = if simulator { "iphonesimulator" } else { "iphoneos" }
+        if dt_name != expected_dt {
+            fail pack_err(.Config, "DTPlatformName must be $expected_dt, got: $dt_name")
+        }
+    }
+    if !simulator {
+        if plutil_optional_bool(path, "LSRequiresIPhoneOS")? is .Some(req) {
+            if !req {
+                fail pack_err(.Config, "LSRequiresIPhoneOS must be true for device builds")
+            }
+        }
+    }
+
+    IosInfoPlist { bundle_id: bundle_id, executable: exe }
+}
+
+fn parse_vtool_platforms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("platform ") {
+            let plat = line[9u64..line.len()].trim()
+            if !plat.is_empty() { out.push(plat) }
+        } else if line == "cmd LC_VERSION_MIN_IPHONEOS" {
+            out.push("IOS")
+        } else if line == "cmd LC_VERSION_MIN_IPHONESIMULATOR" {
+            out.push("IOSSIMULATOR")
+        }
+    }
+    out
+}
+
+fn check_macho_archs_and_platforms(archs: [str], platforms: [str], simulator: bool) fails { PackError } {
+    if archs.is_empty() {
+        fail pack_err(.Config, "executable contains no Mach-O architectures")
+    }
+    if !simulator {
+        for a in archs {
+            if a != "arm64" && a != "arm64e" {
+                fail pack_err(.Config, "device executable contains unsupported architecture: $a")
+            }
+        }
+    }
+    let expected = if simulator { "IOSSIMULATOR" } else { "IOS" }
+    if platforms.len() != archs.len() {
+        fail pack_err(.Config, "could not verify platform for every Mach-O slice (found ${platforms.len()} of ${archs.len()})")
+    }
+    for p in platforms {
+        if p != expected {
+            fail pack_err(.Config, "executable Mach-O platform must be $expected, got: $p")
+        }
+    }
+}
+
+fn verify_executable_macho(exe_path: str, simulator: bool) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let st = std.sys.Fs.lstat(exe_path) catch {
+        e => { fail io_err("stat executable $exe_path", e) }
+    }
+    if st.kind != .File {
+        fail pack_err(.Config, "bundle executable must be a regular file: $exe_path")
+    }
+    if (st.mode & 0o111u16) == 0u16 {
+        fail pack_err(.Config, "bundle executable is not executable: $exe_path")
+    }
+    let arch_res = run_capture(LIPO_BIN, ["-archs", safe_path_arg(exe_path)], "")?
+    if arch_res.exit_code != 0i32 {
+        fail pack_err(.Config, "bundle executable is not a valid Mach-O binary: ${tool_detail(arch_res)}")
+    }
+    let archs: Vec<str> = []
+    for tok in arch_res.stdout.trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { archs.push(t) }
+    }
+    let vtool_res = run_capture(VTOOL_BIN, ["-show-build", safe_path_arg(exe_path)], "")?
+    if vtool_res.exit_code != 0i32 {
+        fail pack_err(.Config, "failed to inspect Mach-O build platform: ${tool_detail(vtool_res)}")
+    }
+    let platforms = parse_vtool_platforms(vtool_res.stdout)
+    check_macho_archs_and_platforms(archs.view_of(), platforms.view_of(), simulator)?
+}
+
+fn is_nested_code_dir_name(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".app") || lower.ends_with(".appex") || lower.ends_with(".framework") ||
+        lower.ends_with(".xcframework") || lower.ends_with(".xpc") || lower.ends_with(".plugin") ||
+        lower.ends_with(".kext")
+}
+
+fn is_nested_code_file_name(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".dylib") || lower.ends_with(".so")
+}
+
+fn read_macho_magic_kind(path: str) -> u32 needs { std.sys.Fs } fails { PackError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => { fail io_err("open $path", e) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => { fail io_err("stat $path", e) }
+    }
+    if st.len < 4u64 { return 0u32 }
+    let head = std.sys.Fs.read_exact_at(fd, 0u64, 4u64) catch {
+        e => { fail io_err("read header $path", e) }
+    }
+    let b0 = head[0]
+    let b1 = head[1]
+    let b2 = head[2]
+    let b3 = head[3]
+    // Thin Mach-O magics (32/64, both endiannesses).
+    if (b0 == 0xfeu8 && b1 == 0xedu8 && b2 == 0xfau8 && (b3 == 0xceu8 || b3 == 0xcfu8)) ||
+       ((b0 == 0xceu8 || b0 == 0xcfu8) && b1 == 0xfau8 && b2 == 0xedu8 && b3 == 0xfeu8) {
+        return 1u32
+    }
+    // Universal Mach-O (FAT) magics: confirm with lipo to avoid false positives on Java .class files.
+    if (b0 == 0xcau8 && b1 == 0xfeu8 && b2 == 0xbau8 && (b3 == 0xbeu8 || b3 == 0xbfu8)) ||
+       ((b0 == 0xbeu8 || b0 == 0xbfu8) && b1 == 0xbau8 && b2 == 0xfeu8 && b3 == 0xcau8) {
+        return 2u32
+    }
+    0u32
+}
+
+fn bundle_dir_has_executable(dir_path: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    for rel in ["Info.plist", "Contents/Info.plist"] {
+        let p = std.path.join(dir_path, rel)
+        let is_file = try {
+            std.sys.Fs.lstat(p)?.kind == .File
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            e => { fail io_err("lstat $p", e) }
+        }
+        if is_file {
+            let res = run_capture(PLUTIL_BIN, ["-extract", "CFBundleExecutable", "raw", "-expect", "string", "-o", "-", safe_path_arg(p)], "")?
+            if res.exit_code == 0i32 { return true }
+        }
+    }
+    false
+}
+
+fn scan_nested_code_dir(dir_path: str, rel_prefix: str, main_exe: str) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        e => { fail io_err("list $dir_path", e) }
+    }
+    for e in entries {
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        let full = std.path.join(dir_path, e.name)
+        if rel_prefix.is_empty() && e.name == "_CodeSignature" { continue }
+        let st = std.sys.Fs.lstat(full) catch {
+            err => { fail io_err("lstat $full", err) }
+        }
+        match st.kind {
+            .Symlink => {
+                let target = std.sys.Fs.read_link(full) catch {
+                    err => { fail io_err("read symlink $rel", err) }
+                }
+                if symlink_escapes_bundle(rel_prefix, target) {
+                    fail pack_err(.Config, "bundle symlink escapes app bundle during signing: $rel -> $target")
+                }
+            }
+            .Dir => {
+                if is_nested_code_dir_name(e.name) {
+                    fail pack_err(.Config, "nested code signing is not supported: $rel")
+                }
+                if std.text.lower(e.name).ends_with(".bundle") && bundle_dir_has_executable(full)? {
+                    fail pack_err(.Config, "nested code signing is not supported: $rel")
+                }
+                scan_nested_code_dir(full, rel, main_exe)?
+            }
+            .File => {
+                if rel == main_exe { continue }
+                if is_nested_code_file_name(e.name) {
+                    fail pack_err(.Config, "nested code signing is not supported: $rel")
+                }
+                let magic = read_macho_magic_kind(full)?
+                if magic == 1u32 {
+                    fail pack_err(.Config, "nested code signing is not supported: $rel")
+                }
+                if magic == 2u32 {
+                    let check = run_capture(LIPO_BIN, ["-archs", safe_path_arg(full)], "")?
+                    if check.exit_code == 0i32 && !check.stdout.trim().is_empty() {
+                        fail pack_err(.Config, "nested code signing is not supported: $rel")
+                    }
+                }
+            }
+            .Other => {
+                fail pack_err(.Config, "unsupported file entry in app bundle: $rel")
+            }
+        }
+    }
+}
+
+fn check_resource_collisions(res_dir: str, exe_name: str) needs { std.sys.Fs } fails { PackError } {
+    let exe_lower = std.text.lower(exe_name)
+    let entries = std.sys.Fs.list(res_dir) catch {
+        e => { fail io_err("list resources $res_dir", e) }
+    }
+    for e in entries {
+        let lower = std.text.lower(e.name)
+        if lower == "info.plist" || lower == exe_lower || lower == "embedded.mobileprovision" || lower == "_codesignature" {
+            fail pack_err(.Config, "resource root collides with reserved bundle entry: ${e.name}")
+        }
+    }
+}
+
+fn xml_plist_data_items(xml_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = xml_text.split("<data>")
+    for i in 1u64..parts.len() {
+        out.push(parts[i].split("</data>")[0].clone())
+    }
+    out
+}
+
+fn sha1_upper_of_der(der: [u8]) -> str {
+    let sum = std.crypto.sha1(der)
+    std.enc.hex_str_in(sum, .Upper)
+}
+
+fn sha1_of_base64_cert(b64: str) -> str fails { PackError } {
+    let tight = b64.replace("\n", "").replace("\t", "").replace(" ", "").replace("\r", "")
+    let der = std.enc.base64_decode_vec(std.bytes.of_str(tight).view_of(), .Standard) catch {
+        _ => { fail pack_err(.Config, "provisioning profile contains invalid base64 certificate data") }
+    }
+    if der.len() < 16u64 || der[0] != 0x30u8 {
+        fail pack_err(.Config, "provisioning profile contains invalid DER certificate")
+    }
+    sha1_upper_of_der(der.view_of())
+}
+
+fn parse_entitlements_json(json_text: str, ctx: str) -> Vec<EntEntry> fails { PackError } {
+    let out: Vec<EntEntry> = []
+    let raw_json_bytes = std.bytes.of_str(json_text)
+    if raw_json_bytes.is_empty() {
+        fail pack_err(.Config, "$ctx must be a dictionary")
+    }
+    try {
+        let cur = std.json.Cursor.new(raw_json_bytes.view_of())
+        if cur.kind()? != .Object {
+            fail pack_err(.Config, "$ctx must be a dictionary")
+        }
+        while cur.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let kind = f.value.kind()?
+            let raw = std.text.from_utf8_slice(f.value.raw()?) catch {
+                _ => { fail pack_err(.Config, "$ctx contains non-UTF-8 value for '$key'") }
+            }
+            match kind {
+                .Bool => {
+                    out.push(EntEntry { key: key, kind: .Bool, bool_val: f.value.as_bool()?, str_val: "", list_val: [], raw_json: raw })
+                }
+                .Str => {
+                    out.push(EntEntry { key: key, kind: .Str, bool_val: false, str_val: f.value.as_str()?, list_val: [], raw_json: raw })
+                }
+                .Array => {
+                    let items: Vec<str> = []
+                    let all_str = true
+                    let arr = f.value
+                    while arr.next_elem()? is .Some(elem) {
+                        if elem.kind()? == .Str {
+                            items.push(elem.as_str()?)
+                        } else {
+                            all_str = false
+                        }
+                    }
+                    if all_str {
+                        out.push(EntEntry { key: key, kind: .StrArray, bool_val: false, str_val: "", list_val: move items, raw_json: raw })
+                    } else {
+                        out.push(EntEntry { key: key, kind: .Other, bool_val: false, str_val: "", list_val: [], raw_json: raw })
+                    }
+                }
+                .Null => {
+                    fail pack_err(.Config, "$ctx contains unsupported null value for '$key'")
+                }
+                _ => {
+                    out.push(EntEntry { key: key, kind: .Other, bool_val: false, str_val: "", list_val: [], raw_json: raw })
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => { fail pack_err(.Config, "$ctx is not valid JSON") }
+        e => { fail e }
+    }
+    out
+}
+
+fn ent_find(entries: [EntEntry], key: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn read_entitlements_plist(path: str, ctx: str) -> Vec<EntEntry> needs { std.sys.Process } fails { PackError } {
+    plutil_lint(path, ctx)?
+    let res = run_capture(PLUTIL_BIN, ["-convert", "json", "-o", "-", safe_path_arg(path)], "")?
+    if res.exit_code != 0i32 {
+        let detail = tool_detail(res)
+        if detail.contains("Invalid object in plist for JSON format") {
+            fail pack_err(.Config, "$ctx contains unsupported non-JSON plist values (such as <data> or <date>); remove unsupported values or supply JSON-compatible entitlements")
+        }
+        fail pack_err(.Config, "cannot parse $ctx as JSON dictionary: $detail")
+    }
+    parse_entitlements_json(res.stdout, ctx)?
+}
+
+fn validate_profile_plist(path: str, bundle_id: str, require_distribution: bool, now_utc: str) -> ProvisionProfile needs { std.sys.Process } fails { PackError } {
+    plutil_lint(path, "provisioning profile")?
+
+    let exp_res = run_capture(PLUTIL_BIN, ["-extract", "ExpirationDate", "raw", "-expect", "date", "-o", "-", safe_path_arg(path)], "")?
+    if exp_res.exit_code != 0i32 {
+        fail pack_err(.Config, "provisioning profile is missing ExpirationDate")
+    }
+    let expires = exp_res.stdout.trim()
+    if !is_utc_iso8601(expires) {
+        fail pack_err(.Config, "provisioning profile has invalid ExpirationDate: $expires")
+    }
+    if expires <= now_utc {
+        fail pack_err(.Config, "provisioning profile expired on $expires")
+    }
+
+    let platforms = json_str_array(plutil_required_json(path, "Platform", "provisioning profile")?, "profile Platform")?
+    if !platforms.contains("iOS") || platforms.contains("iPhoneSimulator") {
+        fail pack_err(.Config, "provisioning profile Platform must allow iOS devices")
+    }
+
+    let certs_res = run_capture(PLUTIL_BIN, ["-extract", "DeveloperCertificates", "xml1", "-o", "-", safe_path_arg(path)], "")?
+    if certs_res.exit_code != 0i32 {
+        fail pack_err(.Config, "provisioning profile is missing DeveloperCertificates")
+    }
+    let signers: Vec<str> = []
+    for raw_b64 in xml_plist_data_items(certs_res.stdout) {
+        signers.push(sha1_of_base64_cert(raw_b64)?)
+    }
+    if signers.is_empty() {
+        fail pack_err(.Config, "provisioning profile contains no DeveloperCertificates")
+    }
+
+    let teams = json_str_array(plutil_required_json(path, "TeamIdentifier", "provisioning profile")?, "profile TeamIdentifier")?
+    if teams.is_empty() {
+        fail pack_err(.Config, "provisioning profile has empty TeamIdentifier")
+    }
+    for t in teams {
+        if !is_team_id(t) {
+            fail pack_err(.Config, "provisioning profile contains invalid TeamIdentifier entry: $t")
+        }
+    }
+
+    let has_devices = false
+    if plutil_optional_json(path, "ProvisionedDevices")? is .Some(dev_json) {
+        let _ = json_str_array(dev_json, "profile ProvisionedDevices")?
+        has_devices = true
+    }
+    if plutil_optional_bool(path, "ProvisionsAllDevices")? is .Some(_) {}
+
+    let ent_json = plutil_required_json(path, "Entitlements", "provisioning profile")?
+    let entitlements = parse_entitlements_json(ent_json, "profile Entitlements")?
+
+    let .Some(app_id_idx) = ent_find(entitlements.view_of(), "application-identifier") else {
+        fail pack_err(.Config, "provisioning profile Entitlements is missing application-identifier")
+    }
+    let app_id_entry = entitlements[app_id_idx]
+    if app_id_entry.kind != .Str {
+        fail pack_err(.Config, "provisioning profile application-identifier must be a string")
+    }
+    let app_id = app_id_entry.str_val.clone()
+    let .Some((team_id, _)) = split_team_app_id(app_id) else {
+        fail pack_err(.Config, "provisioning profile has invalid application-identifier: $app_id")
+    }
+    if !teams.contains(team_id) {
+        fail pack_err(.Config, "provisioning profile TeamIdentifier does not match application-identifier team $team_id")
+    }
+    if fit_app_id(app_id, bundle_id) == 0u32 {
+        fail pack_err(.Config, "provisioning profile application-identifier ($app_id) does not match bundle ID ($bundle_id)")
+    }
+
+    if ent_find(entitlements.view_of(), "com.apple.developer.team-identifier") is .Some(tidx) {
+        let te = entitlements[tidx]
+        if te.kind != .Str || te.str_val != team_id {
+            fail pack_err(.Config, "provisioning profile com.apple.developer.team-identifier does not match $team_id")
+        }
+    }
+
+    if require_distribution {
+        if has_devices {
+            fail pack_err(.Config, "IPA requires a distribution provisioning profile without ProvisionedDevices (development and ad hoc profiles are rejected)")
+        }
+        if ent_find(entitlements.view_of(), "get-task-allow") is .Some(gidx) {
+            let ge = entitlements[gidx]
+            if ge.kind != .Bool || ge.bool_val {
+                fail pack_err(.Config, "IPA distribution profile must not allow get-task-allow")
+            }
+        }
+    }
+
+    ProvisionProfile {
+        team_id: team_id
+        app_id: app_id
+        expires: expires
+        has_provisioned_devices: has_devices
+        platforms: move platforms
+        teams: move teams
+        signers: move signers
+        entitlements: move entitlements
+    }
+}
+
+fn decode_and_validate_profile(profile_path: str, out_plist: str, bundle_id: str, require_distribution: bool) -> ProvisionProfile needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    require_regular_file(profile_path, "provisioning profile")?
+    let dec = run_capture(SECURITY_BIN, ["cms", "-D", "-i", safe_path_arg(profile_path), "-o", safe_path_arg(out_plist)], "")?
+    if dec.exit_code != 0i32 {
+        fail pack_err(.Config, "invalid provisioning profile CMS envelope ($profile_path): ${tool_detail(dec)}")
+    }
+    let now = run_checked(DATE_BIN, ["-u", "+%Y-%m-%dT%H:%M:%SZ"], "")?.stdout.trim()
+    validate_profile_plist(out_plist, bundle_id, require_distribution, now)?
+}
+
+fn validate_entitlements_against_profile(app_ents: [EntEntry], profile: ProvisionProfile, bundle_id: str, require_distribution: bool, ctx: str) fails { PackError } {
+    let expected_app_id = "${profile.team_id}.$bundle_id"
+    let .Some(app_idx) = ent_find(app_ents, "application-identifier") else {
+        fail pack_err(.Config, "$ctx is missing application-identifier")
+    }
+    let app_id_entry = app_ents[app_idx]
+    if app_id_entry.kind != .Str || app_id_entry.str_val != expected_app_id {
+        fail pack_err(.Config, "$ctx application-identifier must equal $expected_app_id")
+    }
+
+    let profile_has_team_ent = ent_find(profile.entitlements.view_of(), "com.apple.developer.team-identifier").is_some()
+    if ent_find(app_ents, "com.apple.developer.team-identifier") is .Some(tidx) {
+        let te = app_ents[tidx]
+        if te.kind != .Str || te.str_val != profile.team_id {
+            fail pack_err(.Config, "$ctx com.apple.developer.team-identifier must equal ${profile.team_id}")
+        }
+    } else if profile_has_team_ent {
+        fail pack_err(.Config, "$ctx is missing com.apple.developer.team-identifier")
+    }
+
+    if require_distribution {
+        if ent_find(app_ents, "get-task-allow") is .Some(gidx) {
+            let ge = app_ents[gidx]
+            if ge.kind != .Bool || ge.bool_val {
+                fail pack_err(.Config, "IPA $ctx must not enable get-task-allow")
+            }
+        }
+    }
+
+    for i in 0u64..app_ents.len() {
+        let ae = app_ents[i]
+        if ae.key == "application-identifier" || ae.key == "com.apple.developer.team-identifier" {
+            continue
+        }
+        if ae.key == "get-task-allow" {
+            if ae.kind != .Bool {
+                fail pack_err(.Config, "$ctx get-task-allow must be a boolean")
+            }
+            if !ae.bool_val { continue }
+            let .Some(pidx) = ent_find(profile.entitlements.view_of(), "get-task-allow") else {
+                fail pack_err(.Config, "$ctx enables get-task-allow which is not allowed by the profile")
+            }
+            let pe = profile.entitlements[pidx]
+            if pe.kind != .Bool || !pe.bool_val {
+                fail pack_err(.Config, "$ctx enables get-task-allow which is not allowed by the profile")
+            }
+            continue
+        }
+        let .Some(pidx) = ent_find(profile.entitlements.view_of(), ae.key) else {
+            fail pack_err(.Config, "$ctx contains entitlement '${ae.key}' not authorized by provisioning profile")
+        }
+        let pe = profile.entitlements[pidx]
+        if ae.key == "com.apple.developer.associated-domains" {
+            if ae.kind != .StrArray {
+                fail pack_err(.Config, "$ctx entitlement 'com.apple.developer.associated-domains' must be an array of strings")
+            }
+            for item in ae.list_val {
+                if !is_concrete_entitlement_token(item) {
+                    fail pack_err(.Config, "$ctx entitlement 'com.apple.developer.associated-domains' contains invalid entry: '$item'")
+                }
+                let allowed = match pe.kind {
+                    .Str => pe.str_val == "*"
+                    .StrArray => for pat in pe.list_val {
+                        if value_matches_pattern(pat, item) { break true }
+                    } else { false }
+                    _ => false
+                }
+                if !allowed {
+                    fail pack_err(.Config, "$ctx entitlement 'com.apple.developer.associated-domains' value '$item' is not authorized by provisioning profile")
+                }
+            }
+            continue
+        }
+        if ae.key == "com.apple.developer.icloud-container-environment" {
+            if ae.kind != .Str || !is_concrete_entitlement_token(ae.str_val) {
+                fail pack_err(.Config, "$ctx entitlement 'com.apple.developer.icloud-container-environment' must be a single concrete string")
+            }
+            let allowed = match pe.kind {
+                .StrArray => pe.list_val.contains(ae.str_val)
+                .Str => ae.str_val == pe.str_val
+                _ => false
+            }
+            if !allowed {
+                fail pack_err(.Config, "$ctx entitlement 'com.apple.developer.icloud-container-environment' value '${ae.str_val}' is not authorized by provisioning profile")
+            }
+            continue
+        }
+        match pe.kind {
+            .Bool => {
+                if ae.kind != .Bool || ae.bool_val != pe.bool_val {
+                    fail pack_err(.Config, "$ctx entitlement '${ae.key}' does not match provisioning profile")
+                }
+            }
+            .Str => {
+                if ae.kind != .Str || !value_matches_pattern(pe.str_val, ae.str_val) {
+                    fail pack_err(.Config, "$ctx entitlement '${ae.key}' does not match provisioning profile")
+                }
+            }
+            .StrArray => {
+                if ae.kind != .StrArray {
+                    fail pack_err(.Config, "$ctx entitlement '${ae.key}' must be an array of strings")
+                }
+                for item in ae.list_val {
+                    if ae.key == "keychain-access-groups" && item.contains("*") {
+                        fail pack_err(.Config, "$ctx entitlement 'keychain-access-groups' must use concrete group IDs, got: '$item'")
+                    }
+                    let allowed = for pat in pe.list_val {
+                        if ae.key == "keychain-access-groups" {
+                            let .Some((pt, _)) = split_team_app_id(pat) else { continue }
+                            let .Some((it, _)) = split_team_app_id(item) else { continue }
+                            if pt == it && value_matches_pattern(pat, item) { break true }
+                        } else if value_matches_pattern(pat, item) {
+                            break true
+                        }
+                    } else { false }
+                    if !allowed {
+                        fail pack_err(.Config, "$ctx entitlement '${ae.key}' value '$item' is not authorized by provisioning profile")
+                    }
+                }
+            }
+            .Other => {
+                if ae.raw_json != pe.raw_json {
+                    fail pack_err(.Config, "$ctx entitlement '${ae.key}' does not match provisioning profile")
+                }
+            }
+        }
+    }
+}
+
+fn derive_entitlements_file(profile: ProvisionProfile, bundle_id: str, out_path: str) needs { std.sys.Fs } fails { PackError } {
+    // Emit only the minimal required identity entitlements; callers opt into capabilities via explicit entitlements.
+    let exact_id = xml_escape("${profile.team_id}.$bundle_id")
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>application-identifier</key>\n\t<string>$exact_id</string>\n"
+    if ent_find(profile.entitlements.view_of(), "com.apple.developer.team-identifier").is_some() {
+        let team = xml_escape(profile.team_id)
+        xml.push("\t<key>com.apple.developer.team-identifier</key>\n\t<string>$team</string>\n")
+    }
+    xml.push("</dict>\n</plist>\n")
+    write_file_create_new(out_path, std.bytes.of_str(xml).view_of(), 0o600u32)?
+}
+
+fn parse_codesign_display(text: str) -> CodesignInfo {
+    let info = CodesignInfo {
+        identifier: ""
+        team_id: ""
+        is_adhoc: false
+        info_plist_not_bound: false
+        sealed_resources_none: false
+        has_authority: false
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("Identifier=") {
+            info.identifier = line[11u64..line.len()].clone()
+        } else if line.starts_with("TeamIdentifier=") {
+            info.team_id = line[15u64..line.len()].clone()
+        } else if line == "Signature=adhoc" {
+            info.is_adhoc = true
+        } else if line.starts_with("CodeDirectory ") && line.contains("(adhoc)") {
+            info.is_adhoc = true
+        } else if line == "Info.plist=not bound" {
+            info.info_plist_not_bound = true
+        } else if line == "Sealed Resources=none" {
+            info.sealed_resources_none = true
+        } else if line.starts_with("Authority=") {
+            info.has_authority = true
+        }
+    }
+    info
+}
+
+priv fn verify_bundle_signature(staged_app: str, tmp: str, info: IosInfoPlist, simulator: bool, require_distribution: bool) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let vres = run_capture(CODESIGN_BIN, ["--verify", "--deep", "--strict", "--verbose=4", safe_path_arg(staged_app)], "")?
+    if vres.exit_code != 0i32 {
+        fail pack_err(.Process, "codesign verification failed: ${tool_detail(vres)}")
+    }
+    let dres = run_checked(CODESIGN_BIN, ["--display", "--verbose=4", safe_path_arg(staged_app)], "")?
+    let cs = parse_codesign_display("${dres.stderr}\n${dres.stdout}")
+    if cs.identifier != info.bundle_id {
+        fail pack_err(.Config, "codesign Identifier (${cs.identifier}) does not match CFBundleIdentifier (${info.bundle_id})")
+    }
+    if cs.info_plist_not_bound {
+        fail pack_err(.Config, "codesign signature does not bind Info.plist")
+    }
+    if simulator {
+        if !cs.is_adhoc {
+            fail pack_err(.Config, "simulator build must be ad hoc signed")
+        }
+        return
+    }
+    if cs.is_adhoc {
+        fail pack_err(.Config, "device and IPA builds must not be ad hoc signed")
+    }
+    if !cs.has_authority || cs.team_id.is_empty() || cs.team_id == "not set" {
+        fail pack_err(.Config, "device and IPA builds require a certificate-backed signature with TeamIdentifier")
+    }
+
+    let embedded = std.path.join(staged_app, "embedded.mobileprovision")
+    let profile_plist = std.path.join(tmp, "embedded.profile.plist")
+    let profile = decode_and_validate_profile(embedded, profile_plist, info.bundle_id, require_distribution)?
+    if cs.team_id != profile.team_id {
+        fail pack_err(.Config, "codesign TeamIdentifier (${cs.team_id}) does not match profile team (${profile.team_id})")
+    }
+
+    // Extract embedded leaf signing cert directly from the signature (no keychain query).
+    let cert_prefix = std.path.join(tmp, "signer-cert-")
+    let _ = run_checked(CODESIGN_BIN, ["--display", "--extract-certificates=${safe_path_arg(cert_prefix)}", safe_path_arg(staged_app)], "")?
+    let leaf_path = "${cert_prefix}0"
+    require_regular_file(leaf_path, "extracted signing certificate")?
+    let leaf_der = std.sys.Fs.read(leaf_path) catch {
+        e => { fail io_err("read extracted signing certificate", e) }
+    }
+    let leaf_sha1 = sha1_upper_of_der(leaf_der.view_of())
+    if !profile.signers.contains(leaf_sha1) {
+        fail pack_err(.Config, "signing certificate ($leaf_sha1) is not authorized by embedded provisioning profile")
+    }
+
+    let ent_res = run_capture(CODESIGN_BIN, ["-d", "--entitlements", ":-", "--xml", safe_path_arg(staged_app)], "")?
+    if ent_res.exit_code != 0i32 {
+        fail pack_err(.Process, "failed to read signed entitlements: ${tool_detail(ent_res)}")
+    }
+    if ent_res.stdout.trim().is_empty() {
+        fail pack_err(.Config, "device and IPA builds must include signed entitlements")
+    }
+    let signed_ent_path = std.path.join(tmp, "signed.entitlements.plist")
+    write_file_create_new(signed_ent_path, std.bytes.of_str(ent_res.stdout).view_of(), 0o600u32)?
+    let signed_ents = read_entitlements_plist(signed_ent_path, "signed entitlements")?
+    validate_entitlements_against_profile(signed_ents.view_of(), profile, info.bundle_id, require_distribution, "signed entitlements")?
+}
+
+fn create_sibling_stage_dir(parent: str) -> str needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    let dir_base = if parent.is_empty() { "." } else { parent }
+    let pid = std.sys.Process.pid()
+    for attempt in 0u64..1024u64 {
+        let cand = std.path.join(dir_base, ".ship-pack-ios-$pid-$attempt")
+        let created = try {
+            std.sys.Fs.create_dir_mode(cand, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            e => { fail io_err("create staging dir $cand", e) }
+        }
+        if created { return cand }
+    }
+    fail pack_err(.Io, "failed to create staging directory under $dir_base")
+}
+
+fn publish_app_no_clobber(staged_app: str, output: str) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    ensure_output_parent(output)?
+    let parent = path_dirname(output)
+    let stage_root = create_sibling_stage_dir(parent)?
+    let stage_app = std.path.join(stage_root, path_basename(output))
+    let reserved = false
+    let published = false
+    let result = try {
+        let _ = run_checked(DITTO_BIN, ["--noqtn", safe_path_arg(staged_app), safe_path_arg(stage_app)], "")?
+        // Atomically reserve output via mkdir(2) so a concurrent empty directory cannot be overwritten by rename(2).
+        let got = try {
+            std.sys.Fs.create_dir_mode(output, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, path } => { fail pack_err(.Io, "reserve output $path: $kind") }
+        }
+        if !got { fail pack_err(.OutputExists, "output already exists: $output") }
+        reserved = true
+        std.sys.Fs.rename(stage_app, output) catch {
+            e => { fail io_err("publish $output", e) }
+        }
+        published = true
+    }
+    if reserved && !published {
+        let rmdir_res = try run_capture("/bin/rmdir", [safe_path_arg(output)], "")
+        // Preserve the original publish error even if removing the empty reservation fails.
+        if rmdir_res.is_err() {}
+    }
+    let cleanup = try std.sys.Fs.remove_tree(stage_root)
+    result?
+    // Publication already succeeded; never return packaging failure on cleanup error.
+    if cleanup.is_err() { return }
+}
+
+fn package_ipa(staged_app: str, tmp: str, output: str) needs { std.sys.Fs, std.sys.Process } fails { PackError } {
+    ensure_absent(output)?
+    let bundle_name = path_basename(staged_app)
+    let ipa_root = std.path.join(tmp, "ipa_root")
+    let payload_dir = std.path.join(ipa_root, "Payload")
+    std.sys.Fs.make_dir_all(payload_dir) catch { e => { fail io_err("create Payload dir", e) } }
+    let payload_app = std.path.join(payload_dir, bundle_name)
+    let _ = run_checked(DITTO_BIN, ["--noqtn", safe_path_arg(staged_app), safe_path_arg(payload_app)], "")?
+    let staged_ipa = std.path.join(tmp, "out.ipa")
+    let _ = run_checked(ZIP_BIN, ["-qry", "--symlinks", safe_path_arg(staged_ipa), "Payload"], ipa_root)?
+    let _ = run_checked(UNZIP_BIN, ["-tqq", safe_path_arg(staged_ipa)], "")?
+    ensure_output_parent(output)?
+    copy_file_no_clobber(staged_ipa, output, 0o644u32)?
+}
+
+/// Assemble, validate, optionally sign, verify, and package an iOS .app bundle or distribution .ipa.
+pub fn build_ios(c: IosInput, format: IosFormat, output: str, simulator: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { PackError } {
+    let plan = validate_ios_request(c, format, output, simulator)?
+    if !(std.os.target() is .MacOs) {
+        fail pack_err(.Config, "iOS packaging requires macOS and Apple command-line tools")
+    }
+    ensure_absent(output)?
+
+    match plan.source {
+        .AppDir { path } => {
+            require_dir(path, "app bundle")?
+            ensure_not_inside(output, path, "app bundle")?
+        }
+        .Assemble { binary, plist, resources } => {
+            require_regular_file(binary, "executable")?
+            require_regular_file(plist, "Info.plist")?
+            if !resources.is_empty() {
+                require_dir(resources, "resources")?
+                ensure_not_inside(output, resources, "resources")?
+            }
+        }
+    }
+    match plan.sign_mode {
+        .SimulatorAdHoc { entitlements } => {
+            if !entitlements.is_empty() { require_regular_file(entitlements, "entitlements")? }
+        }
+        .Explicit { profile, entitlements, .. } => {
+            require_regular_file(profile, "provisioning profile")?
+            if !entitlements.is_empty() { require_regular_file(entitlements, "entitlements")? }
+        }
+        .PreserveExisting => {}
+    }
+
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        let stage_dir = std.path.join(tmp, "stage")
+        std.sys.Fs.create_dir_mode(stage_dir, 0o700u32) catch {
+            e => { fail io_err("create stage dir", e) }
+        }
+
+        let bundle_name = ""
+        let staged_app = ""
+        match plan.source {
+            .AppDir { path } => {
+                bundle_name = match plan.format {
+                    .App => path_basename(output)
+                    .Ipa => path_basename(path)
+                }
+                staged_app = std.path.join(stage_dir, bundle_name)
+                let _ = run_checked(DITTO_BIN, ["--noqtn", safe_path_arg(path), safe_path_arg(staged_app)], "")?
+            }
+            .Assemble { binary, plist, resources } => {
+                let pre_info = parse_info_plist(plist, plan.simulator)?
+                bundle_name = match plan.format {
+                    .App => path_basename(output)
+                    .Ipa => {
+                        if pre_info.executable.ends_with(".app") { pre_info.executable.clone() } else { "${pre_info.executable}.app" }
+                    }
+                }
+                staged_app = std.path.join(stage_dir, bundle_name)
+                std.sys.Fs.create_dir_mode(staged_app, 0o755u32) catch {
+                    e => { fail io_err("create staged app dir", e) }
+                }
+                if !resources.is_empty() {
+                    check_resource_collisions(resources, pre_info.executable)?
+                    let _ = run_checked(DITTO_BIN, ["--noqtn", safe_path_arg(resources), safe_path_arg(staged_app)], "")?
+                }
+                copy_file_no_clobber(binary, std.path.join(staged_app, pre_info.executable), 0o755u32)?
+                copy_file_no_clobber(plist, std.path.join(staged_app, "Info.plist"), 0o644u32)?
+            }
+        }
+
+        let info_plist_path = std.path.join(staged_app, "Info.plist")
+        require_regular_file(info_plist_path, "Info.plist")?
+        let info = parse_info_plist(info_plist_path, plan.simulator)?
+        verify_executable_macho(std.path.join(staged_app, info.executable), plan.simulator)?
+
+        match plan.sign_mode {
+            .SimulatorAdHoc { entitlements } => {
+                scan_nested_code_dir(staged_app, "", info.executable)?
+                let sign_args: Vec<str> = ["--force", "--sign", "-"]
+                if !entitlements.is_empty() {
+                    let ent_copy = std.path.join(tmp, "sim.entitlements.plist")
+                    copy_file_no_clobber(entitlements, ent_copy, 0o600u32)?
+                    let _ = read_entitlements_plist(ent_copy, "entitlements")?
+                    sign_args.push("--entitlements")
+                    sign_args.push(safe_path_arg(ent_copy))
+                }
+                sign_args.push(safe_path_arg(staged_app))
+                let _ = run_checked(CODESIGN_BIN, sign_args.view_of(), "")?
+            }
+            .Explicit { identity, profile, entitlements } => {
+                scan_nested_code_dir(staged_app, "", info.executable)?
+                let profile_plist = std.path.join(tmp, "input.profile.plist")
+                let parsed_profile = decode_and_validate_profile(profile, profile_plist, info.bundle_id, plan.require_distribution)?
+                let ent_path = std.path.join(tmp, "sign.entitlements.plist")
+                if !entitlements.is_empty() {
+                    copy_file_no_clobber(entitlements, ent_path, 0o600u32)?
+                    let user_ents = read_entitlements_plist(ent_path, "entitlements")?
+                    validate_entitlements_against_profile(user_ents.view_of(), parsed_profile, info.bundle_id, plan.require_distribution, "entitlements")?
+                } else {
+                    derive_entitlements_file(parsed_profile, info.bundle_id, ent_path)?
+                }
+                let embedded_dst = std.path.join(staged_app, "embedded.mobileprovision")
+                let emb_exists = try {
+                    let st = std.sys.Fs.lstat(embedded_dst)?
+                    if st.kind != .File {
+                        fail pack_err(.Config, "existing embedded.mobileprovision must be a regular file")
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => false
+                    std.sys.IoError { kind, path } => { fail pack_err(.Io, "stat existing embedded.mobileprovision $path: $kind") }
+                    e => { fail e }
+                }
+                if emb_exists {
+                    std.sys.Fs.remove(embedded_dst) catch { e => { fail io_err("remove old embedded.mobileprovision", e) } }
+                }
+                copy_file_no_clobber(profile, embedded_dst, 0o644u32)?
+                let _ = run_checked(CODESIGN_BIN, ["--force", "--sign", identity.clone(), "--entitlements", safe_path_arg(ent_path), safe_path_arg(staged_app)], "")?
+            }
+            .PreserveExisting => {}
+        }
+
+        verify_bundle_signature(staged_app, tmp, info, plan.simulator, plan.require_distribution)?
+
+        match plan.format {
+            .App => publish_app_no_clobber(staged_app, output)?
+            .Ipa => package_ipa(staged_app, tmp, output)?
+        }
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    // Publication already succeeded; never return packaging failure on temp cleanup error.
+    if cleanup.is_err() { return }
+}

@@ -1,0 +1,213 @@
+namespace ship_pack
+
+fn sample_min_zip_bytes() -> Vec<u8> {
+    // 22-byte local header prefix isn't a real central dir, so emit a valid 22-byte+ PK\x03\x04 ZIP header.
+    let b: Vec<u8> = [
+        0x50u8, 0x4bu8, 0x03u8, 0x04u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x61u8
+    ]
+    b
+}
+
+test "android package id validation enforces reverse-DNS segments" {
+    assert(valid_android_package_id("com.example.demo"))
+    assert(valid_android_package_id("com.example.Demo_App2"))
+    assert(valid_android_package_id("a.b"))
+
+    assert(!valid_android_package_id(""))
+    assert(!valid_android_package_id("demo"))
+    assert(!valid_android_package_id(".com.example"))
+    assert(!valid_android_package_id("com.example."))
+    assert(!valid_android_package_id("com..example"))
+    assert(!valid_android_package_id("com.1example.app"))
+    assert(!valid_android_package_id("com._example.app"))
+    assert(!valid_android_package_id("com.example-app.demo"))
+    assert(!valid_android_package_id("com.example/demo"))
+    assert(!valid_android_package_id("com.example.demo?x=1"))
+    assert(!valid_android_package_id("com.example.demo#frag"))
+    assert(!valid_android_package_id("com.example.demo%2f"))
+
+    let too_long = "com."
+    for _ in 0u64..252u64 { too_long.push("a") }
+    assert(!valid_android_package_id(too_long))
+}
+
+test "identifier and token allowlists reject injection characters" {
+    assert(valid_edit_id("1234567890"))
+    assert(valid_edit_id("edit_abc-123"))
+    assert(!valid_edit_id(""))
+    assert(!valid_edit_id("123/../../x"))
+    assert(!valid_edit_id("123?foo=bar"))
+    assert(!valid_edit_id("123:commit"))
+    assert(!valid_edit_id("123\nheader"))
+
+    assert(valid_asc_key_id("ABC123DEF456"))
+    assert(valid_asc_key_id("TEST_KEY-1"))
+    assert(!valid_asc_key_id(""))
+    assert(!valid_asc_key_id("-bad"))
+    assert(!valid_asc_key_id("../secret"))
+    assert(!valid_asc_key_id("bad/id"))
+    assert(!valid_asc_key_id("bad id"))
+
+    assert(valid_asc_issuer_id("57246542-96fe-1a63-e053-0824d011072a"))
+    assert(!valid_asc_issuer_id(""))
+    assert(!valid_asc_issuer_id("-issuer"))
+    assert(!valid_asc_issuer_id("issuer id"))
+    assert(!valid_asc_issuer_id("issuer/id"))
+
+    assert(valid_play_token("ya29.test_token-123/abc+def="))
+    assert(!valid_play_token(""))
+    assert(!valid_play_token("has space"))
+    assert(!valid_play_token("has\"quote"))
+    assert(!valid_play_token("has\\slash"))
+    assert(!valid_play_token("line1\nheader = x"))
+    assert(!valid_play_token("line1\rheader = x"))
+}
+
+test "play URLs, curl config, and track payload enforce strict structure" {
+    assert(play_edits_url("com.example.demo")? == "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.example.demo/edits")
+    assert(play_upload_bundle_url("com.example.demo", "edit-1")? == "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/com.example.demo/edits/edit-1/bundles?uploadType=media")
+    assert(play_internal_track_url("com.example.demo", "edit-1")? == "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.example.demo/edits/edit-1/tracks/internal")
+    assert(play_commit_url("com.example.demo", "edit-1")? == "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.example.demo/edits/edit-1:commit")
+    assert((try play_upload_bundle_url("com.example.demo", "../evil")).is_err())
+    assert((try play_edits_url("bad/pkg")).is_err())
+
+    let cfg = build_play_curl_config("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.example.demo/edits", "tok_secret_123")?
+    assert(cfg.contains("url = \"https://androidpublisher.googleapis.com/"))
+    assert(cfg.contains("header = \"Authorization: Bearer tok_secret_123\"\n"))
+    assert((try build_play_curl_config("https://evil.example.com/x", "tok_secret_123")).is_err())
+    assert((try build_play_curl_config("http://androidpublisher.googleapis.com/x", "tok_secret_123")).is_err())
+    assert((try build_play_curl_config("https://androidpublisher.googleapis.com/x", "bad\ntok")).is_err())
+
+    let payload = play_track_payload(42u64)?
+    assert(payload == "{\"track\":\"internal\",\"releases\":[{\"status\":\"completed\",\"versionCodes\":[\"42\"]}]}")
+    assert((try play_track_payload(0u64)).is_err())
+    assert((try play_track_payload(2_147_483_648u64)).is_err())
+}
+
+test "play response parsing and curl status decoding reject malformed values" {
+    let parsed = parse_curl_status_output("{\"id\":\"42\"}\n200")
+    assert(parsed is .Some((200u64, "{\"id\":\"42\"}")))
+    assert(parse_curl_status_output("no status line") is .None)
+    assert(parse_curl_status_output("bad\n20x") is .None)
+
+    assert(parse_play_edit_id("{\"id\":\"123456789\",\"expiryTimeSeconds\":\"999\"}")? == "123456789")
+    assert((try parse_play_edit_id("{\"id\":\"123/evil\"}")).is_err())
+    assert((try parse_play_edit_id("{\"id\":123}")).is_err())
+    assert((try parse_play_edit_id("{\"id\":\"123\"} trailing")).is_err())
+    assert((try parse_play_edit_id("[]")).is_err())
+
+    assert(parse_play_version_code("{\"versionCode\":7,\"sha1\":\"abc\"}")? == 7u64)
+    assert((try parse_play_version_code("{\"versionCode\":0}")).is_err())
+    assert((try parse_play_version_code("{\"versionCode\":\"7\"}")).is_err())
+    assert((try parse_play_version_code("{\"versionCode\":2147483648}")).is_err())
+
+    validate_play_track_response(play_track_payload(42u64)?, 42u64)?
+    assert((try validate_play_track_response(play_track_payload(41u64)?, 42u64)).is_err())
+    for invalid in ["{}", "{\"track\":\"internal\",\"releases\":[]}", "{\"track\":\"production\"}", "not json"] {
+        assert (try validate_play_track_response(invalid, 42u64)).is_err()
+    }
+
+    assert(validate_play_commit_response("{\"id\":\"e1\",\"expiryTimeSeconds\":\"1\"}", "e1"))
+    assert(!validate_play_commit_response("{\"id\":\"other\"}", "e1"))
+    assert(!validate_play_commit_response("{}", "e1"))
+    assert(!validate_play_commit_response("not json", "e1"))
+}
+
+test "secret scrubbing and commit error classification distinguish uncertain commits" {
+    let secrets: Vec<str> = ["FAKE_TOKEN_999", "KEY_ID_SECRET"]
+    let scrubbed = scrub_secrets("err Bearer othertok123\nFAKE_TOKEN_999 KEY_ID_SECRET", secrets.view_of())
+    assert(!scrubbed.contains("FAKE_TOKEN_999"))
+    assert(!scrubbed.contains("KEY_ID_SECRET"))
+    assert(!scrubbed.contains("othertok123"))
+    assert(!scrubbed.contains("\n"))
+    assert(scrubbed.contains("[redacted]"))
+
+    let msg_err = parse_play_error_message("{\"error\":{\"message\":\"denied FAKE_TOKEN_999\"}}", secrets.view_of())
+    assert(!msg_err.contains("FAKE_TOKEN_999"))
+    assert(msg_err.contains("denied"))
+
+    let rejected = classify_play_commit_error(
+        .Response { status: 403u64, body: "{\"error\":{\"message\":\"forbidden\"}}", exit_code: 0u8 },
+        secrets.view_of()
+    )
+    assert(rejected.message.contains("rejected"))
+    assert(!rejected.message.contains("uncertain"))
+
+    let timeout = classify_play_commit_error(
+        .TransportFailed { exit_code: .Some(28u8), timed_out: true, stderr: "FAKE_TOKEN_999" },
+        secrets.view_of()
+    )
+    assert(timeout.message.contains("uncertain"))
+    assert(!timeout.message.contains("FAKE_TOKEN_999"))
+
+    let err_500 = classify_play_commit_error(
+        .Response { status: 503u64, body: "", exit_code: 0u8 },
+        secrets.view_of()
+    )
+    assert(err_500.message.contains("uncertain"))
+
+    let err_408 = classify_play_commit_error(
+        .Response { status: 408u64, body: "", exit_code: 0u8 },
+        secrets.view_of()
+    )
+    assert(err_408.message.contains("uncertain"))
+
+    let dns_fail = classify_play_commit_error(
+        .TransportFailed { exit_code: .Some(6u8), timed_out: false, stderr: "resolve" },
+        secrets.view_of()
+    )
+    assert(dns_fail.message.contains("was not sent"))
+
+    let spawn_fail = classify_play_commit_error(
+        .SpawnFailed { reason: "not found" },
+        secrets.view_of()
+    )
+    assert(spawn_fail.message.contains("was not sent"))
+
+    let truncated_200 = classify_play_commit_error(
+        .Response { status: 200u64, body: "{\"id\":\"e1\"}", exit_code: 18u8 },
+        secrets.view_of()
+    )
+    assert(truncated_200.message.contains("uncertain"))
+}
+
+test "release_mobile dry-run validates artifacts without spawning or requiring credentials" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let zip = sample_min_zip_bytes()
+            let ipa = std.path.join(root, "Demo.ipa")
+            let aab = std.path.join(root, "Demo.aab")
+            let bad_zip = std.path.join(root, "NotZip.ipa")
+            let empty_aab = std.path.join(root, "Empty.aab")
+            write_file_create_new(ipa, zip.view_of(), 0o644u32)?
+            write_file_create_new(aab, zip.view_of(), 0o644u32)?
+            write_file_create_new(bad_zip, std.bytes.of_str("definitely not a zip archive payload"), 0o644u32)?
+            write_file_create_new(empty_aab, std.bytes.of_str(""), 0o644u32)?
+
+            let ios_msg = release_mobile(.TestFlight, ipa, "", true)?
+            assert(ios_msg.contains("dry-run"))
+            assert(ios_msg.contains("Demo.ipa"))
+            assert(!ios_msg.contains("started"))
+
+            let android_msg = release_mobile(.PlayInternal, aab, "com.example.demo", true)?
+            assert(android_msg.contains("dry-run"))
+            assert(android_msg.contains("Demo.aab"))
+            assert(android_msg.contains("com.example.demo"))
+
+            assert((try release_mobile(.TestFlight, aab, "", true)).is_err())
+            assert((try release_mobile(.PlayInternal, ipa, "com.example.demo", true)).is_err())
+            assert((try release_mobile(.TestFlight, bad_zip, "", true)).is_err())
+            assert((try release_mobile(.PlayInternal, empty_aab, "com.example.demo", true)).is_err())
+            assert((try release_mobile(.PlayInternal, aab, "", true)).is_err())
+            assert((try release_mobile(.PlayInternal, aab, "bad/pkg", true)).is_err())
+            assert((try release_mobile(.TestFlight, root, "", true)).is_err())
+            assert((try release_mobile(.TestFlight, std.path.join(root, ".ipa"), "", true)).is_err())
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}

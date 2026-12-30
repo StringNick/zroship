@@ -8,6 +8,11 @@ blood test --engine native
 blood build app/ship --dev -o target/zroship
 sh tests/install.sh
 python3 tests/doctor.py target/zroship
+python3 tests/mobile.py target/zroship
+python3 tests/mobile_device.py target/zroship
+python3 tests/mobile_store.py target/zroship
+python3 tests/ios_mobile.py target/zroship
+python3 tests/android_mobile.py target/zroship
 if command -v minisign >/dev/null 2>&1; then
   python3 tests/sign_cli.py
   python3 tests/self_update.py target/zroship

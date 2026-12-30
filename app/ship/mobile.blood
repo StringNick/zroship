@@ -1,0 +1,175 @@
+namespace zroship
+
+const MOBILE_USAGE: str = """
+zroship build ios --config INPUT.json --out APP.app [--simulator] [-- COMMAND ARGS...]
+zroship build android --config INPUT.json --out APP.apk [--debug] [-- COMMAND ARGS...]
+zroship pack ios --config INPUT.json --format app|ipa --out PATH [--simulator]
+zroship pack android --config INPUT.json --format apk|aab --out PATH [--debug]
+zroship run ios --file APP.app --package ID [--simulator] [--device ID]
+zroship run android --file APP.apk --package ID --activity CLASS [--device ID]
+zroship release ios --channel testflight --file APP.ipa (--dry-run | --upload)
+zroship release android --channel internal --file APP.aab --package ID (--dry-run | --upload)
+
+"""
+
+fn is_mobile_command(cmd: str) -> bool {
+    cmd == "build" || cmd == "pack" || cmd == "run" || cmd == "release"
+}
+
+fn mobile_usage(cmd: str, platform: str) -> str {
+    let usage = ""
+    for line in MOBILE_USAGE.split("\n") {
+        if line.starts_with("zroship $cmd $platform ") { usage.push("$line\n") }
+    }
+    usage
+}
+
+fn mobile_flags(args: [str], ios: bool) -> Result<(), str> {
+    let values: Vec<str> = []
+    let switches: Vec<str> = []
+    let action = args[0]
+    if action == "pack" || action == "build" {
+        values = ["--config", "--out"]
+        if action == "pack" { values.push("--format") }
+        switches.push(if ios { "--simulator" } else { "--debug" })
+    } else if action == "run" {
+        values = ["--file", "--package", "--device"]
+        if ios { switches.push("--simulator") } else { values.push("--activity") }
+    } else {
+        values = ["--file", "--channel"]
+        if !ios { values.push("--package") }
+        switches = ["--upload", "--dry-run"]
+    }
+    let flags = args[1u64..args.len()]
+    let ok = validate_flags(flags, values.view_of(), switches.view_of())
+    if ok is .Err(reason) { return .Err(reason.clone()) }
+    for key in values {
+        if key == "--device" && !flag_has(flags, key) { continue }
+        if flag_str(flags, key, "").trim().is_empty() { return .Err("missing $key") }
+    }
+    if action == "release" {
+        let channel = if ios { "testflight" } else { "internal" }
+        if flag_str(flags, "--channel", "") != channel { return .Err("expected --channel $channel") }
+        if flag_has(flags, "--upload") == flag_has(flags, "--dry-run") { return .Err("specify exactly one of --dry-run or --upload") }
+    }
+    if action == "run" && ios && !flag_has(flags, "--simulator") && !flag_has(flags, "--device") {
+        return .Err("specify --simulator or --device ID")
+    }
+    if action == "pack" || action == "build" {
+        let format = flag_str(flags, "--format", if ios { "app" } else { "apk" })
+        if ios && format != "app" && format != "ipa" { return .Err("expected app or ipa") }
+        if !ios && format != "apk" && format != "aab" { return .Err("expected apk or aab") }
+        if format == "ipa" && flag_has(flags, "--simulator") { return .Err("IPA requires an iOS device build") }
+        if format == "aab" && flag_has(flags, "--debug") { return .Err("AAB requires a release key") }
+        let output = flag_str(flags, "--out", "")
+        if !output.ends_with(".$format") || output == ".$format" || output.ends_with("/.$format") {
+            return .Err("expected a named .$format output")
+        }
+    }
+    .Ok(())
+}
+
+// Producer commands come only from argv. Reading an artifact manifest cannot start a build.
+fn mobile_producer(argv: [str]) needs { std.sys.Process, std.sys.Env } fails { ship_pack.PackError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0.starts_with("ZROSHIP_") || pair.0 == "ASC_KEY_ID" || pair.0 == "ASC_ISSUER_ID" ||
+            pair.0 == "API_PRIVATE_KEYS_DIR" { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    cmd.env = .Some(move env)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Inherit
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => { fail ship_pack.PackError { kind: .Process, message: "cannot start ${argv[0]}: $e" } }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => { fail ship_pack.PackError { kind: .Process, message: "cannot wait for ${argv[0]}: $e" } }
+    }
+    if out.status is .Code { code } {
+        if code == 0u8 { return }
+    }
+    let reason = match out.status {
+        .Code { code } => "exit $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown termination"
+    }
+    fail ship_pack.PackError { kind: .Process, message: "${argv[0]} failed ($reason); packaging skipped" }
+}
+
+fn mobile_input(path: str, ios: bool) -> str needs { std.sys.Fs } fails { ship_pack.PackError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576u64) catch {
+        _ => { fail ship_pack.PackError { kind: .Io, message: "cannot read mobile input $path" } }
+    }
+    let allowed: Vec<str> = if ios { ["app", "binary", "plist", "resources", "identity", "profile", "entitlements"] }
+        else { ["manifest", "dex", "libraries", "resources", "assets"] }
+    let valid = try {
+        let cursor = ship_client.json_open_root_object(data.view_of())?
+        let seen: Vec<str> = []
+        loop {
+            let .Some(pair) = ship_client.json_next_field_decoded(mut cursor, mut seen)? else { break }
+            if !allowed.contains(pair.0) { fail ship_client.JsonError.UnknownField }
+            let value = ship_client.json_expect_str(pair.1)?
+            if value.contains("\0") { fail ship_client.JsonError.BadJson }
+        }
+        ship_client.json_require_end(data.view_of(), cursor)?
+    }
+    if valid.is_err() { fail ship_pack.PackError { kind: .Config, message: "invalid mobile input: expected unique string fields for this platform" } }
+    data.to_str() catch { _ => { fail ship_pack.PackError { kind: .Config, message: "expected UTF-8 mobile input" } } }
+}
+
+fn perform_mobile(args: [str], producer: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { ship_pack.PackError, std.json.Bad } {
+    let ios = args[1] == "ios"
+    let simulator = flag_has(args, "--simulator")
+    let file = flag_str(args, "--file", "")
+    let id = flag_str(args, "--package", "")
+    if args[0] == "release" {
+        let store: ship_pack.MobileStore = if ios { .TestFlight } else { .PlayInternal }
+        return ship_pack.release_mobile(store, file, id, flag_has(args, "--dry-run"))?
+    }
+    if args[0] == "run" {
+        let device: ship_pack.MobileDevice = if simulator { .IosSimulator } else if ios { .Iphone } else { .Android }
+        ship_pack.run_mobile(device, file, flag_str(args, "--device", ""), id, flag_str(args, "--activity", ""))?
+        return "Launched $id"
+    }
+    let dest = flag_str(args, "--out", "")
+    if !producer.is_empty() { mobile_producer(producer)? }
+    let input = mobile_input(flag_str(args, "--config", ""), ios)?
+    if ios {
+        let format: ship_pack.IosFormat = if dest.ends_with(".ipa") { .Ipa } else { .App }
+        ship_pack.build_ios(std.json.decode<ship_pack.IosInput>(input)?, format, dest, simulator)?
+    } else {
+        let format: ship_pack.AndroidFormat = if dest.ends_with(".aab") { .Aab } else { .Apk }
+        ship_pack.build_android(std.json.decode<ship_pack.AndroidInput>(input)?, format, dest, flag_has(args, "--debug"))?
+    }
+    "Built $dest"
+}
+
+fn mobile_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let usage = mobile_usage(args[0], args[1])
+    if args.len() == 3u64 && (args[2] == "--help" || args[2] == "-h") { return print_out(usage) }
+    let end = args.len()
+    let first = end
+    if args[0] == "build" {
+        for i in 2u64..args.len() {
+            if args[i] == "--" {
+                end = i
+                first = i + 1u64
+                if first == args.len() || args[first].is_empty() { print_err("expected a build command after --"); return 2u8 }
+                break
+            }
+        }
+    }
+    let flags = args[0u64..end]
+    if mobile_flags(flags, args[1] == "ios") is .Err(reason) { print_err("zroship: $reason\n$usage"); return 2u8 }
+    let status = perform_mobile(flags, args[first..args.len()]) catch {
+        std.json.Bad { .. } => { print_err("zroship: invalid mobile input"); return 1u8 }
+        ship_pack.PackError { message, .. } => { print_err("zroship: $message"); return 1u8 }
+    }
+    print_out("$status\n")
+}

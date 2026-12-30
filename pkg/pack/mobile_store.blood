@@ -1,0 +1,795 @@
+namespace ship_pack
+
+// Explicit release upload for already-signed .ipa (App Store Connect TestFlight)
+// and .aab (Google Play internal testing track) artifacts.
+
+const IPA_SUFFIX: str = ".ipa"
+const AAB_SUFFIX: str = ".aab"
+const ZIP_MIN_BYTES: u64 = 22u64
+
+const XCRUN_BIN: str = "xcrun"
+const CURL_BIN: str = "curl"
+const ASC_KEY_ID_ENV: str = "ASC_KEY_ID"
+const ASC_ISSUER_ID_ENV: str = "ASC_ISSUER_ID"
+const ASC_PRIVATE_KEYS_DIR_ENV: str = "API_PRIVATE_KEYS_DIR"
+const PLAY_TOKEN_ENV: str = "ZROSHIP_PLAY_ACCESS_TOKEN"
+
+const PLAY_API_ORIGIN: str = "https://androidpublisher.googleapis.com"
+const PLAY_INTERNAL_TRACK: str = "internal"
+const PLAY_CONNECT_TIMEOUT_SECS: str = "15"
+const PLAY_META_TIMEOUT_SECS: str = "60"
+const PLAY_UPLOAD_TIMEOUT_SECS: str = "900"
+const ALTOOL_TIMEOUT_NS: u64 = 900_000_000_000u64
+
+const MAX_PACKAGE_ID_LEN: u64 = 255u64
+const MAX_EDIT_ID_LEN: u64 = 128u64
+const MAX_ASC_KEY_ID_LEN: u64 = 64u64
+const MAX_ASC_ISSUER_ID_LEN: u64 = 128u64
+const MAX_PLAY_TOKEN_LEN: u64 = 16_384u64
+const MAX_VERSION_CODE: u64 = 2_100_000_000u64
+const MAX_ERROR_DETAIL_BYTES: u64 = 240u64
+
+/// Destination store track for a pre-signed mobile artifact.
+@derive(Copy, Eq, Show)
+pub enum MobileStore {
+    TestFlight
+    PlayInternal
+}
+
+struct PlayRequest {
+    method: str
+    url: str
+    content_type: str
+    data_arg: str = ""
+    upload_file: str = ""
+    max_time_secs: str
+    add_empty_len: bool = false
+}
+
+enum HttpOutcome {
+    Response { status: u64, body: str, exit_code: u8 }
+    SpawnFailed { reason: str }
+    WriteFailed { exit_code: Option<u8>, timed_out: bool, stderr: str }
+    TransportFailed { exit_code: Option<u8>, timed_out: bool, stderr: str }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn has_nul_or_newline(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+fn store_artifact_suffix(store: MobileStore) -> str {
+    match store {
+        .TestFlight => IPA_SUFFIX
+        .PlayInternal => AAB_SUFFIX
+    }
+}
+
+fn safe_tool_path(path: str) -> str {
+    if path.starts_with("-") { "./$path" } else { path.clone() }
+}
+
+/// Validates an Android applicationId: two or more dot-separated segments,
+/// each starting with an ASCII letter followed by ASCII letters, digits, or '_'.
+fn valid_android_package_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_PACKAGE_ID_LEN { return false }
+    let parts = id.split(".")
+    if parts.len() < 2u64 { return false }
+    for seg in parts {
+        if seg.is_empty() { return false }
+        if !is_ascii_alpha(seg.byte(0u64)) { return false }
+        for i in 1u64..seg.len() {
+            let b = seg.byte(i)
+            if !is_ascii_alnum(b) && b != 95u8 { return false }
+        }
+    }
+    true
+}
+
+fn valid_edit_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_EDIT_ID_LEN { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+fn valid_asc_key_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ASC_KEY_ID_LEN || id.starts_with("-") { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+fn valid_asc_issuer_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ASC_ISSUER_ID_LEN || id.starts_with("-") { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 { return false }
+    }
+    true
+}
+
+fn valid_play_token(token: str) -> bool {
+    if token.is_empty() || token.len() > MAX_PLAY_TOKEN_LEN { return false }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 || b == 0x22u8 || b == 0x5cu8 { return false }
+    }
+    true
+}
+
+fn validate_mobile_artifact(store: MobileStore, artifact: str, snapshot: str) -> str needs { std.sys.Fs } fails { PackError } {
+    let suffix = store_artifact_suffix(store)
+    if artifact.is_empty() || artifact == "." || artifact == ".." || artifact.ends_with("/") {
+        fail pack_err(.Config, "artifact path must be a non-empty $suffix file")
+    }
+    if has_nul_or_newline(artifact) {
+        fail pack_err(.Config, "artifact path must not contain NUL or newline characters")
+    }
+    let name = path_basename(artifact)
+    if name.len() <= suffix.len() || !name.ends_with(suffix) {
+        fail pack_err(.Config, "artifact path must end with $suffix: $artifact")
+    }
+    let st = std.sys.Fs.lstat(artifact) catch {
+        e => { fail io_err("stat artifact $artifact", e) }
+    }
+    if st.kind != .File {
+        fail pack_err(.Config, "artifact must be a regular file (symlinks and directories are rejected): $artifact")
+    }
+    let fd = std.sys.Fs.open(artifact, .ReadNonBlockNoFollow) catch {
+        e => { fail io_err("open artifact $artifact", e) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) catch {
+        e => { fail io_err("stat opened artifact $artifact", e) }
+    }
+    if opened.kind != .File || opened != st {
+        fail pack_err(.Config, "artifact changed during validation or is not a regular file: $artifact")
+    }
+    if opened.len < ZIP_MIN_BYTES {
+        fail pack_err(.Config, "artifact is too small to be a valid $suffix archive: $artifact")
+    }
+    let magic = std.sys.Fs.read_exact_at(fd, 0u64, 4u64) catch {
+        e => { fail io_err("read artifact header $artifact", e) }
+    }
+    // Both .ipa and .aab are non-empty ZIP archives beginning with a local file header.
+    if magic[0u64] != 0x50u8 || magic[1u64] != 0x4bu8 || magic[2u64] != 0x03u8 || magic[3u64] != 0x04u8 {
+        fail pack_err(.Config, "artifact is not a valid ZIP-based $suffix archive: $artifact")
+    }
+    if !snapshot.is_empty() {
+        // Copy the same descriptor we inspected. Never reopen the caller's path between
+        // Apple validation and upload, or after opening a Google Play edit.
+        let dest = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(snapshot), .CreateNew, 0o600u32) catch {
+            e => { fail io_err("create private upload copy", e) }
+        }
+        defer std.sys.Fs.close_quiet(move dest)
+        let offset = 0u64
+        while offset < opened.len {
+            let data = std.sys.Fs.read_exact_at(fd, offset, std.num.min(opened.len - offset, COPY_CHUNK_BYTES)) catch {
+                e => { fail io_err("read $artifact", e) }
+            }
+            std.sys.Fs.write_all(dest, data.view_of()) catch { e => { fail io_err("stage upload", e) } }
+            offset += data.len()
+        }
+        let after = std.sys.Fs.stat_fd(fd) catch { e => { fail io_err("recheck $artifact", e) } }
+        if after != opened { fail pack_err(.Config, "artifact changed while staging upload: $artifact") }
+    }
+    name
+}
+
+fn redact_bearer_tokens(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos = 0u64
+    let needle = "bearer "
+    loop () {
+        let found = lower.find_from(needle, pos) catch { std.NotFound => { break } }
+        let after_prefix = found + needle.len()
+        out.push_str(s[pos..after_prefix])
+        out.push_str("[redacted]")
+        let end = after_prefix
+        while end < s.len() {
+            let b = s.byte(end)
+            if b <= 0x20u8 || b == 0x7fu8 || b == 0x22u8 || b == 0x27u8 || b == 0x3bu8 || b == 0x2cu8 {
+                break
+            }
+            end += 1u64
+        }
+        pos = end
+    }
+    out.push_str(s[pos..s.len()])
+    out.to_str() catch { std.Malformed => "[redacted]" }
+}
+
+fn scrub_secrets(raw: str, secrets: [str]) -> str {
+    let text = raw.clone()
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[redacted]")
+        }
+    }
+    text = redact_bearer_tokens(text)
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    let last_space = true
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let norm = if b < 0x20u8 || b == 0x7fu8 { 0x20u8 } else { b }
+        if norm == 0x20u8 {
+            if !last_space {
+                clean.push_byte(0x20u8)
+                last_space = true
+            }
+        } else {
+            clean.push_byte(norm)
+            last_space = false
+        }
+    }
+    let single = (clean.to_str() catch { std.Malformed => "[redacted]" }).trim()
+    if single.len() <= MAX_ERROR_DETAIL_BYTES {
+        return single
+    }
+    let cut = single.floor_char_boundary(MAX_ERROR_DETAIL_BYTES)
+    "${single[0u64..cut]}..."
+}
+
+fn asc_key_search_paths(key_id: str) -> Vec<str> needs { std.sys.Env } fails { PackError } {
+    let filename = "AuthKey_$key_id.p8"
+    let paths: Vec<str> = ["./private_keys/$filename"]
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        if has_nul_or_newline(home) {
+            fail pack_err(.Config, "HOME contains invalid control characters")
+        }
+        let base = trim_trailing_slashes(home)
+        paths.push("$base/private_keys/$filename")
+        paths.push("$base/.private_keys/$filename")
+        paths.push("$base/.appstoreconnect/private_keys/$filename")
+    }
+    if std.sys.Env.var_non_empty(ASC_PRIVATE_KEYS_DIR_ENV) is .Some(custom) {
+        if has_nul_or_newline(custom) {
+            fail pack_err(.Config, "$ASC_PRIVATE_KEYS_DIR_ENV contains invalid control characters")
+        }
+        let base = trim_trailing_slashes(custom)
+        paths.push("$base/$filename")
+    }
+    paths
+}
+
+fn find_asc_private_key(key_id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { PackError } {
+    for candidate in asc_key_search_paths(key_id)? {
+        let fd = std.sys.Fs.open(candidate, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { .. } => { continue }
+        }
+        let st = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close_quiet(move fd)
+        if st is .Ok(info) && info.kind == .File && info.len > 0u64 {
+            return candidate.clone()
+        }
+    }
+    fail pack_err(
+        .Config,
+        r#"App Store Connect private key AuthKey_<ASC_KEY_ID>.p8 not found as a readable regular file in ./private_keys, ~/private_keys, ~/.private_keys, ~/.appstoreconnect/private_keys, or $API_PRIVATE_KEYS_DIR"#
+    )
+}
+
+fn run_altool_step(step: str, args: [str], secrets: [str], context_prefix: str) needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(XCRUN_BIN)
+    std.sys.arg(mut cmd, "altool")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, ALTOOL_TIMEOUT_NS)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            let detail = "${scrub_secrets(output.stdout, secrets)} ${scrub_secrets(output.stderr, secrets)}".trim()
+            if detail.is_empty() {
+                fail pack_err(.Process, "Apple TestFlight $step failed$context_prefix (non-zero exit status)")
+            }
+            fail pack_err(.Process, "Apple TestFlight $step failed$context_prefix: $detail")
+        }
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            fail pack_err(.Process, "Apple TestFlight $step timed out$context_prefix")
+        }
+        std.sys.IoError { kind: .NotFound, .. } => {
+            fail pack_err(.Process, "xcrun not found; install Xcode command-line tools on macOS to upload to App Store Connect")
+        }
+        e => {
+            let detail = scrub_secrets("$e", secrets)
+            fail pack_err(.Process, "Apple TestFlight $step could not run xcrun altool$context_prefix: $detail")
+        }
+    }
+}
+
+fn release_testflight(artifact: str, artifact_name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    let key_id = match std.sys.Env.var_non_empty(ASC_KEY_ID_ENV) {
+        .Some(v) => v
+        .None => { fail pack_err(.Config, "missing $ASC_KEY_ID_ENV environment variable") }
+    }
+    if !valid_asc_key_id(key_id) {
+        fail pack_err(.Config, "invalid $ASC_KEY_ID_ENV value")
+    }
+    let issuer_id = match std.sys.Env.var_non_empty(ASC_ISSUER_ID_ENV) {
+        .Some(v) => v
+        .None => { fail pack_err(.Config, "missing $ASC_ISSUER_ID_ENV environment variable") }
+    }
+    if !valid_asc_issuer_id(issuer_id) {
+        fail pack_err(.Config, "invalid $ASC_ISSUER_ID_ENV value")
+    }
+    let key_path = find_asc_private_key(key_id)?
+    let secrets: Vec<str> = [key_id.clone(), issuer_id.clone(), key_path]
+    let file_arg = safe_tool_path(artifact)
+    // Match `xcrun altool --help` syntax: `--validate-app <file>` and `--upload-app -f <file>`.
+    run_altool_step(
+        "validation",
+        ["--validate-app", file_arg.clone(), "--api-key", key_id.clone(), "--api-issuer", issuer_id.clone()],
+        secrets.view_of(),
+        ""
+    )?
+    run_altool_step(
+        "upload",
+        ["--upload-app", "-f", file_arg, "--api-key", key_id, "--api-issuer", issuer_id],
+        secrets.view_of(),
+        " after validation passed"
+    )?
+    "submitted $artifact_name to App Store Connect for TestFlight; pending Apple processing (testing has not started)"
+}
+
+fn curl_cfg_escape(s: str) -> str fails { PackError } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail pack_err(.Config, "invalid control character in curl configuration")
+        }
+        if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => { fail pack_err(.Config, "invalid UTF-8 in curl configuration") } }
+}
+
+fn build_play_curl_config(url: str, token: str) -> str fails { PackError } {
+    if !url.starts_with("$PLAY_API_ORIGIN/") {
+        fail pack_err(.Config, "refusing non-Google Play API URL")
+    }
+    if !valid_play_token(token) {
+        fail pack_err(.Config, "invalid $PLAY_TOKEN_ENV value")
+    }
+    let esc_url = curl_cfg_escape(url)?
+    let esc_tok = curl_cfg_escape(token)?
+    "url = \"$esc_url\"\nheader = \"Authorization: Bearer $esc_tok\"\n"
+}
+
+fn play_edits_url(package_id: str) -> str fails { PackError } {
+    if !valid_android_package_id(package_id) {
+        fail pack_err(.Config, "invalid Android package id")
+    }
+    "$PLAY_API_ORIGIN/androidpublisher/v3/applications/$package_id/edits"
+}
+
+fn play_upload_bundle_url(package_id: str, edit_id: str) -> str fails { PackError } {
+    if !valid_android_package_id(package_id) {
+        fail pack_err(.Config, "invalid Android package id")
+    }
+    if !valid_edit_id(edit_id) {
+        fail pack_err(.Process, "Google Play returned an invalid edit id")
+    }
+    "$PLAY_API_ORIGIN/upload/androidpublisher/v3/applications/$package_id/edits/$edit_id/bundles?uploadType=media"
+}
+
+fn play_internal_track_url(package_id: str, edit_id: str) -> str fails { PackError } {
+    if !valid_android_package_id(package_id) {
+        fail pack_err(.Config, "invalid Android package id")
+    }
+    if !valid_edit_id(edit_id) {
+        fail pack_err(.Process, "Google Play returned an invalid edit id")
+    }
+    "$PLAY_API_ORIGIN/androidpublisher/v3/applications/$package_id/edits/$edit_id/tracks/$PLAY_INTERNAL_TRACK"
+}
+
+fn play_commit_url(package_id: str, edit_id: str) -> str fails { PackError } {
+    if !valid_android_package_id(package_id) {
+        fail pack_err(.Config, "invalid Android package id")
+    }
+    if !valid_edit_id(edit_id) {
+        fail pack_err(.Process, "Google Play returned an invalid edit id")
+    }
+    "$PLAY_API_ORIGIN/androidpublisher/v3/applications/$package_id/edits/$edit_id:commit"
+}
+
+fn play_track_payload(version_code: u64) -> str fails { PackError } {
+    if version_code == 0u64 || version_code > MAX_VERSION_CODE {
+        fail pack_err(.Process, "Google Play returned an out-of-range versionCode")
+    }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("track")
+    w.str(PLAY_INTERNAL_TRACK)
+    w.key("releases")
+    w.begin_array()
+    w.begin_object()
+    w.key("status")
+    w.str("completed")
+    w.key("versionCodes")
+    w.begin_array()
+    w.str("$version_code")
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn parse_curl_status_output(stdout: str) -> Option<(u64, str)> {
+    let n = stdout.len()
+    if n < 4u64 || stdout.byte(n - 4u64) != 10u8 { return .None }
+    let d0 = stdout.byte(n - 3u64)
+    let d1 = stdout.byte(n - 2u64)
+    let d2 = stdout.byte(n - 1u64)
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) || !is_ascii_digit(d2) { return .None }
+    let code = (d0 - 48u8).to_u64() * 100u64 + (d1 - 48u8).to_u64() * 10u64 + (d2 - 48u8).to_u64()
+    .Some((code, stdout[0u64..(n - 4u64)].clone()))
+}
+
+fn parse_json_root_object(raw: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    let check = std.json.Cursor.new(raw)
+    if check.kind()? != .Object {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "object", found: .Other }
+    }
+    check.skip_value()?
+    if !check.at_end() {
+        fail std.json.Bad { at: check.offset(), field: .None, expected: "end of input", found: .Other }
+    }
+    std.json.Cursor.new(raw)
+}
+
+fn parse_play_edit_id(body: str) -> str fails { PackError } {
+    let raw = std.bytes.of_str(body)
+    let id = try {
+        let root = parse_json_root_object(raw.view_of())?
+        root.field("id")?.as_str()?
+    } catch {
+        _ => { fail pack_err(.Process, "Google Play edit creation returned invalid JSON or missing id") }
+    }
+    if !valid_edit_id(id) {
+        fail pack_err(.Process, "Google Play returned an invalid edit id")
+    }
+    id
+}
+
+fn parse_play_version_code(body: str) -> u64 fails { PackError } {
+    let raw = std.bytes.of_str(body)
+    let vc = try {
+        let root = parse_json_root_object(raw.view_of())?
+        root.field("versionCode")?.as_u64()?
+    } catch {
+        _ => { fail pack_err(.Process, "Google Play bundle upload returned invalid JSON or missing versionCode") }
+    }
+    if vc == 0u64 || vc > MAX_VERSION_CODE {
+        fail pack_err(.Process, "Google Play returned an out-of-range versionCode")
+    }
+    vc
+}
+
+fn validate_play_track_response(body: str, version_code: u64) fails { PackError } {
+    let raw = std.bytes.of_str(body)
+    let matches = try {
+        let root = parse_json_root_object(raw.view_of())?
+        let releases = root.field("releases")?
+        let .Some(release) = releases.next_elem()? else { fail pack_err(.Process, "Google Play returned no internal release") }
+        let codes = release.field("versionCodes")?
+        let .Some(code) = codes.next_elem()? else { fail pack_err(.Process, "Google Play returned no version code") }
+        root.field("track")?.as_str()? == PLAY_INTERNAL_TRACK &&
+            release.field("status")?.as_str()? == "completed" && code.as_str()? == "$version_code" &&
+            codes.next_elem()?.is_none() && releases.next_elem()?.is_none()
+    } catch {
+        std.json.Bad { .. } => { fail pack_err(.Process, "Google Play track update returned an invalid release") }
+        e => { fail e }
+    }
+    if !matches {
+        fail pack_err(.Process, "Google Play did not confirm the requested internal release")
+    }
+}
+
+fn validate_play_commit_response(body: str, expected_edit_id: str) -> bool {
+    let raw = std.bytes.of_str(body)
+    let id = try {
+        let root = parse_json_root_object(raw.view_of())?
+        root.field("id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    id == expected_edit_id
+}
+
+fn parse_play_error_message(body: str, secrets: [str]) -> str {
+    let raw = std.bytes.of_str(body)
+    let msg = try {
+        let root = parse_json_root_object(raw.view_of())?
+        root.field("error")?.field("message")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => { return "" }
+    }
+    scrub_secrets(msg, secrets)
+}
+
+fn exit_code_of(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code { code } => .Some(code)
+        _ => .None
+    }
+}
+
+fn send_play_request(req: PlayRequest, token: str) -> HttpOutcome needs { std.sys.Process } fails { PackError } {
+    let cfg = build_play_curl_config(req.url, token)?
+    let secrets: Vec<str> = [token.clone()]
+    let cmd = std.sys.command(CURL_BIN)
+    for a in [
+        "-q", "--silent", "--show-error", "--globoff",
+        "--proto", "=https", "--tlsv1.2",
+        "--retry", "0",
+        "--connect-timeout", PLAY_CONNECT_TIMEOUT_SECS,
+        "--max-time", req.max_time_secs.clone(),
+        "--request", req.method.clone(),
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    if !req.content_type.is_empty() {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "Content-Type: ${req.content_type}")
+    }
+    if req.add_empty_len {
+        std.sys.arg(mut cmd, "--header")
+        std.sys.arg(mut cmd, "Content-Length: 0")
+    }
+    // Stream the bundle. --data-binary @file buffers the entire AAB in curl.
+    if !req.upload_file.is_empty() {
+        std.sys.arg(mut cmd, "--upload-file")
+        std.sys.arg(mut cmd, req.upload_file)
+    } else {
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, req.data_arg)
+    }
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\\n%{http_code}")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+
+    // Pass URL and Authorization bearer header over stdin so the token never enters argv or disk.
+    let child = std.sys.spawn_stdin(cmd) catch {
+        e => { return .SpawnFailed { reason: scrub_secrets("$e", secrets.view_of()) } }
+    }
+    let write_res = try child.write_all(std.bytes.of_str(cfg).view_of())
+    let out_res = try child.close()
+    if write_res is .Err(_) {
+        return match out_res {
+            .Ok(out) => .WriteFailed {
+                exit_code: exit_code_of(out.status),
+                timed_out: out.timed_out,
+                stderr: scrub_secrets(out.stderr, secrets.view_of()),
+            }
+            .Err(ce) => .WriteFailed {
+                exit_code: .None,
+                timed_out: ce.kind == .TimedOut,
+                stderr: scrub_secrets("$ce", secrets.view_of()),
+            }
+        }
+    }
+    let out = match out_res {
+        .Ok(o) => o
+        .Err(ce) => {
+            return .TransportFailed {
+                exit_code: .None,
+                timed_out: ce.kind == .TimedOut,
+                stderr: scrub_secrets("$ce", secrets.view_of()),
+            }
+        }
+    }
+    let code_opt = exit_code_of(out.status)
+    if parse_curl_status_output(out.stdout) is .Some((status, body)) {
+        if status >= 100u64 && status <= 599u64 {
+            let exit_code = code_opt ?? 255u8
+            return .Response { status: status, body: body, exit_code: exit_code }
+        }
+    }
+    .TransportFailed {
+        exit_code: code_opt,
+        timed_out: out.timed_out,
+        stderr: scrub_secrets(out.stderr, secrets.view_of()),
+    }
+}
+
+fn format_transport_note(exit_code: Option<u8>, timed_out: bool, stderr: str) -> str {
+    if timed_out || exit_code is .Some(28u8) {
+        return if stderr.is_empty() { "timed out" } else { "timed out: $stderr" }
+    }
+    let prefix = match exit_code {
+        .Some(code) => "curl exit $code"
+        .None => "transport error"
+    }
+    if stderr.is_empty() { prefix } else { "$prefix: $stderr" }
+}
+
+fn is_definite_commit_rejection(status: u64) -> bool {
+    status >= 400u64 && status < 500u64 && status != 408u64
+}
+
+fn classify_play_step_error(step: str, outcome: HttpOutcome, secrets: [str], edit_note: str) -> PackError {
+    match outcome {
+        .SpawnFailed { reason } => pack_err(.Process, "Google Play $step failed (could not run curl): ${scrub_secrets(reason, secrets)}$edit_note"),
+        .WriteFailed { exit_code, timed_out, stderr } => {
+            let note = format_transport_note(exit_code, timed_out, scrub_secrets(stderr, secrets))
+            pack_err(.Process, "Google Play $step failed sending request config ($note)$edit_note")
+        }
+        .TransportFailed { exit_code, timed_out, stderr } => {
+            let note = format_transport_note(exit_code, timed_out, scrub_secrets(stderr, secrets))
+            pack_err(.Process, "Google Play $step failed ($note)$edit_note")
+        }
+        .Response { status, body, exit_code } => {
+            if status >= 200u64 && status < 300u64 && exit_code != 0u8 {
+                return pack_err(.Process, "Google Play $step interrupted after HTTP $status (curl exit $exit_code)$edit_note")
+            }
+            let detail = parse_play_error_message(body, secrets)
+            if detail.is_empty() {
+                pack_err(.Process, "Google Play $step failed with HTTP $status$edit_note")
+            } else {
+                pack_err(.Process, "Google Play $step failed with HTTP $status: $detail$edit_note")
+            }
+        }
+    }
+}
+
+fn classify_play_commit_error(outcome: HttpOutcome, secrets: [str]) -> PackError {
+    let verify_hint = "; verify the internal track in Play Console before retrying"
+    match outcome {
+        .SpawnFailed { reason } => pack_err(.Process, "Google Play edit commit was not sent (could not run curl): ${scrub_secrets(reason, secrets)}"),
+        .WriteFailed { exit_code, timed_out, stderr } => {
+            let note = format_transport_note(exit_code, timed_out, scrub_secrets(stderr, secrets))
+            pack_err(.Process, "Google Play edit commit outcome is uncertain ($note)$verify_hint")
+        }
+        .TransportFailed { exit_code, timed_out, stderr } => {
+            if !timed_out && exit_code is .Some(6u8) {
+                return pack_err(.Process, "Google Play edit commit was not sent (DNS resolution failed)")
+            }
+            if !timed_out && exit_code is .Some(7u8) {
+                return pack_err(.Process, "Google Play edit commit was not sent (connection failed)")
+            }
+            let note = format_transport_note(exit_code, timed_out, scrub_secrets(stderr, secrets))
+            pack_err(.Process, "Google Play edit commit outcome is uncertain ($note)$verify_hint")
+        }
+        .Response { status, body, exit_code } => {
+            if (exit_code == 0u8 || exit_code == 22u8) && is_definite_commit_rejection(status) {
+                let detail = parse_play_error_message(body, secrets)
+                if detail.is_empty() {
+                    return pack_err(.Process, "Google Play edit commit rejected with HTTP $status")
+                }
+                return pack_err(.Process, "Google Play edit commit rejected with HTTP $status: $detail")
+            }
+            if status >= 200u64 && status < 300u64 && exit_code != 0u8 {
+                return pack_err(.Process, "Google Play edit commit outcome is uncertain (interrupted after HTTP $status, curl exit $exit_code)$verify_hint")
+            }
+            let detail = parse_play_error_message(body, secrets)
+            if detail.is_empty() {
+                pack_err(.Process, "Google Play edit commit outcome is uncertain (HTTP $status)$verify_hint")
+            } else {
+                pack_err(.Process, "Google Play edit commit outcome is uncertain (HTTP $status: $detail)$verify_hint")
+            }
+        }
+    }
+}
+
+fn require_play_ok(step: str, outcome: HttpOutcome, secrets: [str], edit_note: str) -> str fails { PackError } {
+    match outcome {
+        .Response { status, body, exit_code } if exit_code == 0u8 && status >= 200u64 && status < 300u64 => body.clone()
+        other => { fail classify_play_step_error(step, other, secrets, edit_note) }
+    }
+}
+
+fn release_play_internal(artifact: str, artifact_name: str, package_id: str) -> str needs { std.sys.Env, std.sys.Process } fails { PackError } {
+    let token = match std.sys.Env.var_non_empty(PLAY_TOKEN_ENV) {
+        .Some(v) => v
+        .None => { fail pack_err(.Config, "missing $PLAY_TOKEN_ENV environment variable") }
+    }
+    if !valid_play_token(token) {
+        fail pack_err(.Config, "invalid $PLAY_TOKEN_ENV value")
+    }
+    let secrets: Vec<str> = [token.clone()]
+    let edit_note = " (uncommitted edit was not published)"
+
+    let insert_out = send_play_request(PlayRequest {
+        method: "POST",
+        url: play_edits_url(package_id)?,
+        content_type: "application/json",
+        data_arg: "{}",
+        max_time_secs: PLAY_META_TIMEOUT_SECS,
+    }, token)?
+    let insert_body = require_play_ok("edit creation", insert_out, secrets.view_of(), "")?
+    let edit_id = parse_play_edit_id(insert_body)?
+
+    let upload_out = send_play_request(PlayRequest {
+        method: "POST",
+        url: play_upload_bundle_url(package_id, edit_id)?,
+        content_type: "application/octet-stream",
+        upload_file: safe_tool_path(artifact),
+        max_time_secs: PLAY_UPLOAD_TIMEOUT_SECS,
+    }, token)?
+    let upload_body = require_play_ok("bundle upload", upload_out, secrets.view_of(), edit_note)?
+    let version_code = parse_play_version_code(upload_body) catch {
+        e => { fail pack_err(e.kind, "${e.message}$edit_note") }
+    }
+
+    let track_out = send_play_request(PlayRequest {
+        method: "PUT",
+        url: play_internal_track_url(package_id, edit_id)?,
+        content_type: "application/json",
+        data_arg: play_track_payload(version_code)?,
+        max_time_secs: PLAY_META_TIMEOUT_SECS,
+    }, token)?
+    let track_body = require_play_ok("internal track update", track_out, secrets.view_of(), edit_note)?
+    validate_play_track_response(track_body, version_code) catch {
+        e => { fail pack_err(e.kind, "${e.message}$edit_note") }
+    }
+
+    let commit_out = send_play_request(PlayRequest {
+        method: "POST",
+        url: play_commit_url(package_id, edit_id)?,
+        content_type: "",
+        data_arg: "",
+        max_time_secs: PLAY_META_TIMEOUT_SECS,
+        add_empty_len: true,
+    }, token)?
+    let commit_body = match commit_out {
+        .Response { status, body, exit_code } if exit_code == 0u8 && status >= 200u64 && status < 300u64 => body
+        other => { fail classify_play_commit_error(other, secrets.view_of()) }
+    }
+    if !validate_play_commit_response(commit_body, edit_id) {
+        fail pack_err(.Process, "Google Play edit commit outcome is uncertain (unexpected commit response); verify the internal track in Play Console before retrying")
+    }
+    "submitted $artifact_name (versionCode $version_code) to Google Play internal track for $package_id (edit committed)"
+}
+
+/// Validates and optionally uploads a pre-signed .ipa to App Store Connect TestFlight
+/// or a pre-signed .aab to the Google Play internal testing track.
+pub fn release_mobile(store: MobileStore, artifact: str, package_id: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    if store is .PlayInternal && !valid_android_package_id(package_id) {
+        fail pack_err(.Config, "invalid Android package id (expected reverse-DNS segments like com.example.app)")
+    }
+    if dry_run {
+        let artifact_name = validate_mobile_artifact(store, artifact, "")?
+        let checks = "file path and ZIP header only; integrity, signature, app ID and credentials not checked; no upload performed"
+        return match store {
+            .TestFlight => "dry-run: $artifact_name to App Store Connect TestFlight ($checks)"
+            .PlayInternal => "dry-run: $artifact_name to Google Play internal track ($package_id; $checks)"
+        }
+    }
+    let dir = create_private_temp_dir()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let snapshot = "$dir/upload${store_artifact_suffix(store)}"
+    let artifact_name = validate_mobile_artifact(store, artifact, snapshot)?
+    match store {
+        .TestFlight => release_testflight(snapshot, artifact_name)?
+        .PlayInternal => release_play_internal(snapshot, artifact_name, package_id)?
+    }
+}

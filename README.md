@@ -14,6 +14,8 @@
   <a href="#macos-disk-images"><b>DMG</b></a> ·
   <a href="#windows-portable-or-installer"><b>Windows</b></a> ·
   <a href="#desktop-installers"><b>Installers</b></a> ·
+  <a href="docs/testflight.md"><b>TestFlight</b></a> ·
+  <a href="docs/android-release.md"><b>APK &amp; Google Play</b></a> ·
   <a href="#embed-in-your-app"><b>SDK</b></a> ·
   <a href="skills/"><b>Skills</b></a>
 </p>
@@ -46,6 +48,33 @@ zroship --update 1.2.3     # example: request an exact signed version, even an o
 ```
 
 **The v0.2.0 downloads above predate these commands and have no signed CLI manifests.** For in-place updates, first pin the publisher's independently verified minisign public key at `~/.config/zroship/cli.pub`. The CLI never fetches a key or falls back to unsigned checksums. See [CLI updates](docs/cli-updates.md) for requirements, rollback and publishing.
+
+## Mobile builds (source builds after v0.2.0)
+
+Use [iOS and TestFlight](docs/testflight.md) for a simulator app, device signing, IPA and App Store Connect upload. Use [Android releases](docs/android-release.md) for sideloadable APKs, signed app bundles and Google Play internal testing.
+
+The CLI takes compiled artifacts, not an Xcode or Gradle project. You can run any compiler first, or pass its argument list after `--` to `build`. No shell is implied. A failed compiler stops the build. `pack` never runs a compiler from a JSON file.
+
+```sh
+zroship doctor ios
+zroship doctor android --json
+zroship build ios --config ios.json --out Demo.app --simulator
+zroship pack android --config android.json --format apk --out Demo.apk
+```
+
+Use fresh output paths. Relative paths in mobile JSON resolve from the working directory. `release` takes a finished store artifact and requires **either** `--dry-run` **or** `--upload`. An upload is never part of `build` or `pack`. Use the stores, not the desktop delta updater, to distribute executable updates.
+
+### Check the mobile toolchain
+
+Run `sh tests/check.sh` with Xcode and the Android SDK configured. Put `bundletool` on `PATH` to exercise AAB signing, generation of a universal APK and native library alignment. Check for explicit tool skips. Store tests use simulated transports. No production credentials are needed.
+
+For an optional end-to-end build with the ZrowUI Bench demo, use a checkout that exposes `zrowui export`, and both built CLIs:
+
+```sh
+python3 tests/mobile_export.py target/zroship "$ZROWUI_CHECKOUT" "$ZROWUI_CHECKOUT/target/zrowui"
+```
+
+This builds a simulator `.app`, signs APK and AAB with a temporary key, compares the DEX and native library against the input, and checks the offline Play release plan. It neither installs on devices nor uploads to a store.
 
 ## Try a patch
 

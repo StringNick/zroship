@@ -1,0 +1,250 @@
+namespace ship_pack
+
+fn android_sample_manifest(debuggable: str, test_only: str, with_res_label: bool) -> str {
+    let label = if with_res_label { "@string/app_name" } else { "Demo" }
+    let dbg_attr = if debuggable.is_empty() { "" } else { " android:debuggable=\"$debuggable\"" }
+    let test_attr = if test_only.is_empty() { "" } else { " android:testOnly=\"$test_only\"" }
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.example.demo\" android:versionCode=\"1\" android:versionName=\"1.0.0\">\n  <uses-sdk android:minSdkVersion=\"24\" android:targetSdkVersion=\"36\" />\n  <application android:label=\"$label\"$dbg_attr$test_attr />\n</manifest>\n"
+}
+
+test "AndroidInput JSON decode applies optional empty defaults" {
+    let minimal = r#"{"manifest":"AndroidManifest.xml","dex":"build/classes.dex"}"#
+    let decoded = std.json.decode<AndroidInput>(minimal) catch {
+        e => { fail pack_err(.Config, "decode failed: $e") }
+    }
+    assert(decoded.manifest == "AndroidManifest.xml")
+    assert(decoded.dex == "build/classes.dex")
+    assert(decoded.resources == "")
+    assert(decoded.libraries == "")
+    assert(decoded.assets == "")
+
+    let full = r#"{"manifest":"m.xml","dex":"c.dex","resources":"res","libraries":"lib","assets":"assets"}"#
+    let decoded_full = std.json.decode<AndroidInput>(full) catch {
+        e => { fail pack_err(.Config, "decode full failed: $e") }
+    }
+    assert(decoded_full.resources == "res")
+    assert(decoded_full.libraries == "lib")
+    assert(decoded_full.assets == "assets")
+}
+
+test "android version parsing selects newest stable SDK and rejects previews" {
+    let v35 = android_parse_version_parts("35.0.0")
+    let v37 = android_parse_version_parts("37.0.0")
+    let p36 = android_parse_version_parts("android-36")
+    let p37 = android_parse_version_parts("android-37.0")
+    assert(v35 is .Some(_) && v37 is .Some(_) && p36 is .Some(_) && p37 is .Some(_))
+    let .Some(a) = v35 else { return }
+    let .Some(b) = v37 else { return }
+    let .Some(c) = p36 else { return }
+    let .Some(d) = p37 else { return }
+    assert(android_cmp_version_parts(a.view_of(), b.view_of()) == .Less)
+    assert(android_cmp_version_parts(c.view_of(), d.view_of()) == .Less)
+    assert(android_parse_version_parts("37.0.0-rc1") is .None)
+    assert(android_parse_version_parts("android-36-ext18") is .None)
+    assert(android_parse_version_parts("") is .None)
+    assert(android_parse_version_parts("android-") is .None)
+}
+
+test "android_manifest_release_issue blocks debuggable, testOnly, and resource refs" {
+    let clean = """
+    N: android=http://schemas.android.com/apk/res/android (line=2)
+      E: manifest (line=2)
+          E: application (line=4)
+            A: http://schemas.android.com/apk/res/android:debuggable(0x0101000f)=false (Raw: "false")
+            A: http://schemas.android.com/apk/res/android:testOnly(0x01010272)=false
+              E: meta-data (line=5)
+                A: http://schemas.android.com/apk/res/android:name(0x01010003)="debuggable"
+                A: http://schemas.android.com/apk/res/android:value(0x01010024)=true
+    """
+    assert(android_manifest_release_issue(clean) is .None)
+
+    let dbg = """
+    N: ns=http://schemas.android.com/apk/res/android (line=2)
+      E: manifest (line=2)
+          E: application (line=4)
+            A: http://schemas.android.com/apk/res/android:debuggable(0x0101000f)=true (Raw: "true")
+    """
+    assert(android_manifest_release_issue(dbg) is .Some(_))
+
+    let dbg_ref = """
+    N: ns=http://schemas.android.com/apk/res/android (line=2)
+      E: manifest (line=2)
+          E: application (line=4)
+            A: http://schemas.android.com/apk/res/android:debuggable(0x0101000f)=@bool/is_dbg
+    """
+    assert(android_manifest_release_issue(dbg_ref) is .Some(_))
+
+    let test_only = """
+    N: android=http://schemas.android.com/apk/res/android (line=2)
+      E: manifest (line=2)
+          E: application (line=4)
+            A: http://schemas.android.com/apk/res/android:testOnly(0x01010272)=true
+    """
+    assert(android_manifest_release_issue(test_only) is .Some(_))
+}
+
+test "android signing validation enforces debug APK only, release env vars, and redaction" {
+    assert((try android_validate_signing_values(true, .Aab, .Some("/home/u"), .None, .None, .None, .None)).is_err())
+    assert((try android_validate_signing_values(true, .Apk, .None, .None, .None, .None, .None)).is_err())
+    let dbg = android_validate_signing_values(true, .Apk, .Some("/home/u/"), .None, .None, .None, .None)?
+    assert(dbg.keystore == "/home/u/.android/debug.keystore")
+    assert(dbg.alias == "androiddebugkey")
+
+    assert((try android_validate_signing_values(false, .Apk, .None, .None, .Some("a"), .Some("s"), .Some("k"))).is_err())
+    assert((try android_validate_signing_values(false, .Aab, .None, .Some("k.jks"), .None, .Some("s"), .Some("k"))).is_err())
+    assert((try android_validate_signing_values(false, .Aab, .None, .Some("k.jks"), .Some("a"), .Some(""), .Some("k"))).is_err())
+    assert((try android_validate_signing_values(false, .Aab, .None, .Some("k.jks"), .Some("a"), .Some("s"), .None)).is_err())
+    assert((try android_validate_signing_values(false, .Aab, .None, .Some("k.jks"), .Some("-alias"), .Some("s"), .Some("k"))).is_err())
+    let rel = android_validate_signing_values(false, .Aab, .None, .Some("k.jks"), .Some("a"), .Some("s!"), .Some("k!"))?
+    assert(rel.keystore == "k.jks" && rel.alias == "a" && rel.store_pass == "s!" && rel.key_pass == "k!")
+
+    let env = android_build_child_env(
+        [("PATH", "/usr/bin"), ("ZROSHIP_STORE_PASSWORD", "leak1"), ("BLOOD_PROFILE_STATS_FD", "9")],
+        [("ZROSHIP_STORE_PASSWORD", "fresh")],
+        ["ZROSHIP_KEY_PASSWORD"]
+    )
+    assert(env.contains("PATH=/usr/bin"))
+    assert(env.contains("ZROSHIP_STORE_PASSWORD=fresh"))
+    assert(!env.contains("ZROSHIP_STORE_PASSWORD=leak1"))
+    assert(!env.contains("BLOOD_PROFILE_STATS_FD=9"))
+
+    let redacted = android_redact_secrets("bad store=topsecret key=othersecret", ["topsecret", "othersecret"])
+    assert(!redacted.contains("topsecret") && !redacted.contains("othersecret"))
+    assert(redacted.contains("[redacted]"))
+}
+
+fn android_make_dex_header(v4: u8, v5: u8, v6: u8, file_size: u32, header_size: u32, endian: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for _ in 0u64..ANDROID_DEX_HEADER_SIZE {
+        buf.push(0u8)
+    }
+    buf[0] = 0x64u8
+    buf[1] = 0x65u8
+    buf[2] = 0x78u8
+    buf[3] = 0x0au8
+    buf[4] = v4
+    buf[5] = v5
+    buf[6] = v6
+    buf[7] = 0x00u8
+    buf[32] = (file_size & 0xffu32).to_u8()
+    buf[33] = ((file_size >> 8u32) & 0xffu32).to_u8()
+    buf[34] = ((file_size >> 16u32) & 0xffu32).to_u8()
+    buf[35] = ((file_size >> 24u32) & 0xffu32).to_u8()
+    buf[36] = (header_size & 0xffu32).to_u8()
+    buf[37] = ((header_size >> 8u32) & 0xffu32).to_u8()
+    buf[38] = ((header_size >> 16u32) & 0xffu32).to_u8()
+    buf[39] = ((header_size >> 24u32) & 0xffu32).to_u8()
+    buf[40] = (endian & 0xffu32).to_u8()
+    buf[41] = ((endian >> 8u32) & 0xffu32).to_u8()
+    buf[42] = ((endian >> 16u32) & 0xffu32).to_u8()
+    buf[43] = ((endian >> 24u32) & 0xffu32).to_u8()
+    buf
+}
+
+test "android_validate_dex_header validates magic, version, sizes, and endian tag" {
+    let ok035 = android_make_dex_header(0x30u8, 0x33u8, 0x35u8, 112u32, 0x70u32, 0x12345678u32)
+    android_validate_dex_header(ok035.view_of(), 112u64)?
+    let ok037 = android_make_dex_header(0x30u8, 0x33u8, 0x37u8, 668u32, 0x70u32, 0x12345678u32)
+    android_validate_dex_header(ok037.view_of(), 668u64)?
+    let ok040 = android_make_dex_header(0x30u8, 0x34u8, 0x30u8, 256u32, 0x70u32, 0x12345678u32)
+    android_validate_dex_header(ok040.view_of(), 256u64)?
+    let container = android_make_dex_header(0x30u8, 0x34u8, 0x31u8, 256u32, 0x70u32, 0x12345678u32)
+    assert (try android_validate_dex_header(container.view_of(), 256u64)).is_err()
+
+    assert((try android_validate_dex_header(std.bytes.of_str("dex").view_of(), 3u64)).is_err())
+    let bad_magic = android_make_dex_header(0x30u8, 0x33u8, 0x37u8, 112u32, 0x70u32, 0x12345678u32)
+    bad_magic[0] = 0x78u8
+    assert((try android_validate_dex_header(bad_magic.view_of(), 112u64)).is_err())
+    let bad_v036 = android_make_dex_header(0x30u8, 0x33u8, 0x36u8, 112u32, 0x70u32, 0x12345678u32)
+    assert((try android_validate_dex_header(bad_v036.view_of(), 112u64)).is_err())
+    let bad_v999 = android_make_dex_header(0x39u8, 0x39u8, 0x39u8, 112u32, 0x70u32, 0x12345678u32)
+    assert((try android_validate_dex_header(bad_v999.view_of(), 112u64)).is_err())
+    let bad_len = android_make_dex_header(0x30u8, 0x33u8, 0x37u8, 200u32, 0x70u32, 0x12345678u32)
+    assert((try android_validate_dex_header(bad_len.view_of(), 112u64)).is_err())
+    let bad_hdr = android_make_dex_header(0x30u8, 0x33u8, 0x37u8, 112u32, 0x78u32, 0x12345678u32)
+    assert((try android_validate_dex_header(bad_hdr.view_of(), 112u64)).is_err())
+    let bad_endian = android_make_dex_header(0x30u8, 0x33u8, 0x37u8, 112u32, 0x70u32, 0x78563412u32)
+    assert((try android_validate_dex_header(bad_endian.view_of(), 112u64)).is_err())
+}
+
+test "android_jarsigner_verified rejects unsigned and signer-error output" {
+    assert(android_jarsigner_verified("jar verified.\n\nWarning:\nThe signer's certificate is self-signed.\n"))
+    assert(!android_jarsigner_verified("\nno manifest.\n\njar is unsigned.\n"))
+    assert(!android_jarsigner_verified("jar verified, with signer errors.\n"))
+    assert(!android_jarsigner_verified(""))
+}
+
+test "android SDK selection prefers newest complete build-tools 35+ and platform" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let bt = std.path.join(root, "build-tools")
+            let pl = std.path.join(root, "platforms")
+            for d in [
+                "$bt/34.0.0/lib",
+                "$bt/35.0.0/lib",
+                "$bt/37.0.0",
+                "$bt/38.0.0",
+                "$pl/android-36",
+                "$pl/android-99"
+            ] {
+                std.sys.Fs.make_dir_all(d) catch { e => { fail io_err("mkdir $d", e) } }
+            }
+            // Stray numeric files and incomplete dirs must be skipped.
+            write_file_create_new("$bt/99.0.0", std.bytes.of_str("stray"), 0o644u32)?
+            write_file_create_new("$bt/34.0.0/aapt2", std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new("$bt/34.0.0/zipalign", std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new("$bt/34.0.0/lib/apksigner.jar", std.bytes.of_str("jar"), 0o644u32)?
+            write_file_create_new("$bt/35.0.0/aapt2", std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new("$bt/35.0.0/zipalign", std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new("$bt/35.0.0/lib/apksigner.jar", std.bytes.of_str("jar"), 0o644u32)?
+            write_file_create_new("$bt/37.0.0/aapt2", std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new("$pl/android-100", std.bytes.of_str("stray"), 0o644u32)?
+            write_file_create_new("$pl/android-36/android.jar", std.bytes.of_str("jar"), 0o644u32)?
+
+            assert(android_newest_build_tools(bt, .Apk) == "35.0.0")
+            assert(android_newest_build_tools(bt, .Aab) == "37.0.0")
+            assert(android_newest_platform(pl) == "android-36")
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
+
+test "build_android rejects bad suffix, missing signing env, and debug AAB" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let manifest = std.path.join(root, "AndroidManifest.xml")
+            let dex = std.path.join(root, "classes.dex")
+            write_file_create_new(manifest, std.bytes.of_str(android_sample_manifest("", "", false)), 0o644u32)?
+            write_file_create_new(dex, std.bytes.of_str("dex"), 0o644u32)?
+            let cfg = AndroidInput { manifest: manifest.clone(), dex: dex.clone() }
+
+            match try build_android(cfg, .Apk, std.path.join(root, "out.aab"), true) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for .aab with Apk format") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            match try build_android(cfg, .Aab, std.path.join(root, "out.apk"), false) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for .apk with Aab format") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            match try build_android(cfg, .Aab, std.path.join(root, "out.aab"), true) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for debug AAB") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            let patch = std.sys.EnvPatch.new().unset_all([
+                ANDROID_KEYSTORE_ENV, ANDROID_KEY_ALIAS_ENV, ANDROID_STORE_PASS_ENV, ANDROID_KEY_PASS_ENV
+            ])
+            let missing_env = provide { std.sys.Env = std.sys.Env.Overlay(move patch) } {
+                try build_android(cfg, .Apk, std.path.join(root, "rel.apk"), false)
+            }
+            match missing_env {
+                .Ok(_) => { fail pack_err(.Config, "expected Config when release env vars are unset") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}
