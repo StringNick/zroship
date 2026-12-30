@@ -1,0 +1,173 @@
+namespace ship_install
+
+/// Use a dedicated private directory. The caller owns its lock and reserves path.part.
+pub struct Download {
+    pub url: str
+    pub path: str
+    pub size: u64
+    pub sha256: [u8; 32]
+    pub attempts: u32 = 3u32
+}
+
+const RANGE_BYTES: u64 = 1048576u64
+const MAX_METADATA_BYTES: u64 = 393216u64
+
+fn http_cmd(url: str, cap: u64) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for a in ["-q", "--silent", "--globoff", "--fail", "--max-time", "45", "--connect-timeout", "8", "--proto", "=http,https", "--max-filesize", "$cap", "--url", url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\\n%{http_code}")
+    cmd
+}
+
+// Keep curl's --fail to discard error bodies, but read its status even on exit 22.
+fn request(cmd: std.sys.Command, attempts: u32) -> (u64, str)
+    needs { std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let last: DownloadError = .Transport
+    for i in 0u32..attempts {
+        if i > 0u32 { std.sys.Clock.sleep(std.time.millis(200i64 * i.to_i64())) }
+        let o = std.sys.Process.run_status(cmd) catch { _ => { fail .Transport } }
+        let n = o.stdout.len()
+        let status = if n >= 4u64 && o.stdout.byte(n - 4u64) == 10u8 {
+            parse_strict_u64(ascii_slice(o.stdout, n - 3u64, n)) ?? 0u64
+        } else { 0u64 }
+        if status >= 300u64 && status < 400u64 { fail .RedirectDenied }
+        if status == 408u64 || status == 429u64 || (status >= 500u64 && status < 600u64) {
+            last = .BadStatus
+            continue
+        }
+        if status >= 400u64 { fail .BadStatus }
+        if o.timed_out || o.status is .Code { code: 28u8 } {
+            last = .Timeout
+            continue
+        }
+        if o.status is .Code { code: 63u8 } { fail .TooLarge }
+        if o.status is .Code { code: 0u8 } {
+            if status != 200u64 && status != 206u64 { fail .BadStatus }
+            return (status, o.stdout[0u64..n-4u64].clone())
+        }
+        last = .Transport
+    }
+    fail last
+}
+
+/// Bounded text transport for signed metadata. No redirects or implicit curl config.
+pub fn fetch_metadata(url: str, attempts: u32) -> str needs { std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let parsed = parse_url(url)?
+    if attempts == 0u32 || attempts > 8u32 { fail .InvalidSize }
+    let (code, text) = request(http_cmd(parsed.normalized, MAX_METADATA_BYTES), attempts)?
+    if code != 200u64 { fail .BadStatus }
+    if text.len() > MAX_METADATA_BYTES { fail .TooLarge }
+    text
+}
+
+fn fetch_range(d: Download, dir: str, offset: u64, count: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let last = offset + count - 1u64
+    let cmd = http_cmd(d.url, d.size)
+    std.sys.in_dir(mut cmd, dir)
+    for a in ["--range", "$offset-$last", "--dump-header", "headers", "--output", "body"] { std.sys.arg(mut cmd, a) }
+    let (code, _) = request(cmd, d.attempts)?
+    if code == 200u64 { return d.size }
+    let h = std.sys.Fs.read_regular_bounded_nofollow("$dir/headers", 65536u64) catch { _ => { fail .BadRange } }
+    let text = h.to_str() catch { _ => { fail .BadRange } }
+    let found = false
+    for raw in text.split("\n") {
+        let line = std.text.ascii_lower_str(raw.trim())
+        if line.starts_with("http/") { found = false }
+        if line.starts_with("content-range:") {
+            if found || line[14u64..line.len()].trim() != "bytes $offset-$last/${d.size}" { fail .BadRange }
+            found = true
+        }
+    }
+    if !found { fail .BadRange }
+    count
+}
+
+fn stage_http(d: Download, dir: str, part: str, progress: (u64,u64) -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, DownloadError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateNoFollow, 0o600u32)?
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let original = std.sys.Fs.stat_fd(fd)?
+        if original.kind != .File || original.nlink != 1u64 || original.file_id().is_none() ||
+            original.file_id() != std.sys.Fs.lstat(part)?.file_id() { fail .UnsafeFile }
+        let offset = original.len
+        if offset > d.size {
+            std.sys.Fs.truncate(fd, 0u64)?
+            offset = 0u64
+        }
+        while offset < d.size {
+            if !progress(offset, d.size) { fail .Cancelled }
+            let count = std.num.min(d.size - offset, RANGE_BYTES)
+            let received = fetch_range(d, dir, offset, count)?
+            let body = std.sys.Fs.open("$dir/body", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move body)
+            let st = std.sys.Fs.stat_fd(body)?
+            if st.kind != .File || st.len != received { fail .BadRange }
+            // A server ignoring Range must supply the entire object. Restart, never append it.
+            if received == d.size { offset = 0u64 }
+            let pos = 0u64
+            while pos < received {
+                let chunk = std.sys.Fs.read_exact_at(body,pos,std.num.min(RANGE_BYTES,received-pos))?
+                if std.sys.Fs.write_at(fd,offset,chunk.view_of())? != chunk.len() { fail .Io }
+                offset += chunk.len()
+                pos += chunk.len()
+            }
+        }
+        if !progress(offset, d.size) { fail .Cancelled }
+        std.sys.Fs.sync(fd, .Ordered)?
+        if original.file_id() != std.sys.Fs.lstat(part)?.file_id() { fail .UnsafeFile }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn download(d: Download, progress: (u64,u64) -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let parsed = parse_url(d.url)?
+    if d.path.is_empty() || d.path.ends_with("/") { fail .InvalidPath }
+    if d.size == 0u64 || d.size > MAX_DOWNLOAD_SIZE || d.attempts == 0u32 || d.attempts > 8u32 { fail .InvalidSize }
+    let present = std.sys.Fs.lstat(d.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let normalized = d.clone()
+            normalized.url = parsed.normalized
+            return download_new(normalized,progress)?
+        }
+        _ => { fail .Io }
+    }
+    if present.kind != .File || present.len != d.size { fail .ForeignFile }
+    if present.nlink == 2u64 {
+        recover_links(d.path, "${d.path}.part", d.size, d.sha256, |_| true) catch {
+            ship_patch.StreamError.PublishedCleanupPending => { fail .CleanupPending }
+            _ => { fail .ForeignFile }
+        }
+        if !progress(d.size,d.size) { fail .Cancelled }
+        return
+    }
+    if present.nlink != 1u64 { fail .ForeignFile }
+    let hash = file_digest(d.path) catch { _ => { fail .UnsafeFile } }
+    if !ship_patch.bytes_eq_32(hash,d.sha256) { fail .ForeignFile }
+    if !progress(d.size,d.size) { fail .Cancelled }
+}
+
+fn download_new(d: Download, progress: (u64,u64) -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DownloadError } {
+    let dir = "${d.path}.http-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let part = "${d.path}.part"
+    std.sys.Fs.create_dir_mode(dir,0o700u32) catch { _ => { fail .Io } }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    stage_http(d,dir,part,progress) catch {
+        std.sys.IoError { .. } => { fail .Io }
+        e => { fail e }
+    }
+    let hash = file_digest(part) catch { _ => { fail .UnsafeFile } }
+    let source = std.path.OsPath.from_str(part)
+    if !ship_patch.bytes_eq_32(hash,d.sha256) {
+        std.sys.Fs.remove_os(source) catch { _ => { fail .Io } }
+        fail .DigestMismatch
+    }
+    std.sys.Fs.link_os(source,std.path.OsPath.from_str(d.path)) catch { _ => { fail .Io } }
+    std.sys.Fs.remove_os(source) catch { _ => { fail .CleanupPending } }
+}

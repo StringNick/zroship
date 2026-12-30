@@ -1,0 +1,173 @@
+namespace ship_pack
+
+/// One x64 executable. Use a stable upgrade code across MSI versions.
+@derive(Eq, Show, std.Json)
+pub struct MsiInstaller {
+    pub binary: str
+    pub title: str
+    pub manufacturer: str
+    pub identifier: str
+    pub version: str
+    pub upgrade_code: str
+    pub icon: str = ""
+}
+
+/// The publisher must match the subject of the certificate used after packaging.
+@derive(Eq, Show, std.Json)
+pub struct MsixInstaller {
+    pub binary: str
+    pub title: str
+    pub publisher: str
+    pub publisher_name: str
+    pub identifier: str
+    pub version: str
+    pub logo: str
+    pub small_logo: str
+    pub store_logo: str
+}
+
+fn windows_name(s: str) -> bool {
+    if s.len() < 3u64 || s.len() > 50u64 || s.ends_with(".") || s.contains("..") { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { continue }
+        if i == 0u64 || (b != 45u8 && b != 46u8) { return false }
+    }
+    true
+}
+
+fn windows_version(s: str, msix: bool) -> bool {
+    let parts = s.split(".")
+    if parts.len() != (if msix { 4u64 } else { 3u64 }) { return false }
+    for i in 0u64..parts.len() {
+        let n = std.num.parse_u64(parts[i]) ?? 65536u64
+        if n > 65535u64 { return false }
+        if "$n" != parts[i] || (!msix && i < 2u64 && n > 255u64) || (msix && i == 0u64 && n == 0u64) { return false }
+    }
+    true
+}
+
+fn windows_text(s: str) -> bool {
+    !s.trim().is_empty() && s.len() <= 128u64 && !has_xml_invalid_ctrl(s) && !s.contains("$") && !s.contains("!") && !s.contains("[") && !s.contains("]") && !s.contains("\n") && !s.contains("\r")
+}
+
+fn upgrade_guid(s: str) -> bool {
+    if s.len() != 36u64 || s == "00000000-0000-0000-0000-000000000000" { return false }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+fn msi_wxs(c: MsiInstaller) -> str fails { PackError } {
+    if !windows_name(c.identifier) || !windows_text(c.title) || !windows_text(c.manufacturer) || !upgrade_guid(c.upgrade_code) || !windows_version(c.version, false) {
+        fail pack_err(.Config, "invalid MSI name, manufacturer, upgrade GUID or three-part version")
+    }
+    let logo = if c.icon.is_empty() { "" } else { r#"<Icon Id="app.ico" SourceFile="app.ico"/><Property Id="ARPPRODUCTICON" Value="app.ico"/>"# }
+    // wixl may leave File.Version blank for a versioned PE. MSI costs the new
+    // component before removing the old product, so force this one file to copy.
+    """
+    <?xml version="1.0" encoding="utf-8"?>
+    <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+      <Product Id="*" Name="${xml_escape(c.title)}" Manufacturer="${xml_escape(c.manufacturer)}" Language="1033" Version="${c.version}" UpgradeCode="${c.upgrade_code}">
+        <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"/>
+        <Media Id="1" Cabinet="data.cab" EmbedCab="yes"/>
+        <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
+        <Property Id="REINSTALLMODE" Value="amus"/>
+        $logo
+        <Directory Id="TARGETDIR" Name="SourceDir">
+          <Directory Id="LocalAppDataFolder"><Directory Id="Programs" Name="Programs">
+            <Directory Id="INSTALLDIR" Name="ship-${c.identifier}">
+              <Component Id="Payload" Guid="*" Win64="yes">
+                <File Id="MainExe" Name="app.exe" Source="app.exe" KeyPath="yes" DiskId="1"/>
+              </Component>
+            </Directory>
+          </Directory></Directory>
+        </Directory>
+        <Feature Id="Main" Title="Application" Level="1"><ComponentRef Id="Payload"/></Feature>
+      </Product>
+    </Wix>
+    """
+}
+
+fn msix_manifest(c: MsixInstaller) -> str fails { PackError } {
+    if !windows_name(c.identifier) || !windows_text(c.title) || !windows_text(c.publisher_name) || !windows_text(c.publisher) || !c.publisher.starts_with("CN=") || c.publisher.len() < 4u64 || !windows_version(c.version, true) {
+        fail pack_err(.Config, "invalid MSIX identity, publisher or four-part version")
+    }
+    let name = xml_escape(c.title)
+    """
+    <?xml version="1.0" encoding="utf-8"?>
+    <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+      <Identity Name="${c.identifier}" Version="${c.version}" Publisher="${xml_escape(c.publisher)}" ProcessorArchitecture="x64"/>
+      <Properties><DisplayName>$name</DisplayName><PublisherDisplayName>${xml_escape(c.publisher_name)}</PublisherDisplayName><Logo>Store.png</Logo></Properties>
+      <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.22621.0"/></Dependencies>
+      <Resources><Resource Language="en-us"/></Resources>
+      <Applications><Application Id="App" Executable="app.exe" EntryPoint="Windows.FullTrustApplication">
+        <uap:VisualElements DisplayName="$name" Description="$name" BackgroundColor="transparent" Square150x150Logo="Logo.png" Square44x44Logo="Small.png"/>
+      </Application></Applications>
+      <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+    </Package>
+    """
+}
+
+pub fn build_msi(c: MsiInstaller, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    validate_output_suffix(output, ".msi")?
+    let xml = msi_wxs(c)?
+    ensure_absent(output)?
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        copy_file_no_clobber(c.binary, "$tmp/app.exe", 0o644u32)?
+        if !c.icon.is_empty() { copy_file_no_clobber(c.icon, "$tmp/app.ico", 0o644u32)? }
+        write_file_create_new("$tmp/package.wxs", std.bytes.of_str(xml), 0o600u32)?
+        run_tool_in_dir("wixl", tmp, ["-a", "x64", "-o", "out.msi", "package.wxs"], "install wixl from msitools")?
+        ensure_output_parent(output)?
+        copy_file_no_clobber("$tmp/out.msi", output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    if cleanup is .Err(e) { fail io_err("remove temporary directory", e) }
+}
+
+pub fn build_msix(c: MsixInstaller, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
+    validate_output_suffix(output, ".msix")?
+    let xml = msix_manifest(c)?
+    ensure_absent(output)?
+    let tmp = create_private_temp_dir()?
+    let result = try {
+        let dir = "$tmp/layout"
+        std.sys.Fs.make_dir_all(dir) catch { e => { fail io_err("make MSIX layout", e) } }
+        copy_file_no_clobber(c.binary, "$dir/app.exe", 0o644u32)?
+        copy_file_no_clobber(c.logo, "$dir/Logo.png", 0o644u32)?
+        copy_file_no_clobber(c.small_logo, "$dir/Small.png", 0o644u32)?
+        copy_file_no_clobber(c.store_logo, "$dir/Store.png", 0o644u32)?
+        write_file_create_new("$dir/AppxManifest.xml", std.bytes.of_str(xml), 0o600u32)?
+        run_tool_in_dir("makeappx", tmp, ["pack", "/d", "layout", "/p", "out.msix", "/no"], "install MakeAppx from the Windows SDK")?
+        ensure_output_parent(output)?
+        copy_file_no_clobber("$tmp/out.msix", output, 0o644u32)?
+    }
+    let cleanup = try std.sys.Fs.remove_tree(tmp)
+    result?
+    if cleanup is .Err(e) { fail io_err("remove temporary directory", e) }
+}
+
+test "MSI major upgrades always reinstall the single versioned executable" {
+    let cfg = MsiInstaller { binary: "v2.exe", title: "Demo", manufacturer: "Example", identifier: "Example.Demo",
+        version: "2.0.0", upgrade_code: "096FCDFA-E879-4975-85ED-89A95ECC01CD" }
+    let wxs = msi_wxs(cfg)?
+    assert wxs.contains("<MajorUpgrade ") && wxs.contains(r#"<Property Id="REINSTALLMODE" Value="amus"/>"#)
+}
+
+test "MSI and MSIX validate identity, versions and XML fields" {
+    assert windows_version("1.2.65535", false)
+    assert !windows_version("256.2.0", false)
+    assert !windows_version("1.0.0", true)
+    assert !windows_version("1.02.0.0", true)
+    assert !windows_name("../Demo")
+    assert !windows_text(r#"$(var.Inject)"#)
+    assert !upgrade_guid("bad")
+    let cfg = MsixInstaller { binary: "app.exe", title: "A & B", publisher: "CN=Example", publisher_name: "Example", identifier: "Example.Demo", version: "1.0.0.0", logo: "large.png", small_logo: "small.png", store_logo: "store.png" }
+    assert msix_manifest(cfg)?.contains("A &amp; B")
+}

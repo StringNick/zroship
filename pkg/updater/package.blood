@@ -1,0 +1,9 @@
+Package {
+    name: "ship_updater"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "ship_client" },
+        Dep { name: "ship_install", caps: [.Fs, .Clock, .Process] },
+        Dep { name: "ship_release", caps: [.Fs, .Process, .Env, .Random, .Stdio, .Clock] }
+    ]
+}

@@ -1,0 +1,7 @@
+{
+  "app": "org.example.demo",
+  "name": "Demo",
+  "executable": "Demo",
+  "version": "1.0.0",
+  "main_binary": "build/Demo.exe"
+}

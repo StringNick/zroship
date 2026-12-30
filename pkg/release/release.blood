@@ -17,6 +17,8 @@ pub const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
 pub const CACHE_MUTABLE: str = "no-cache, max-age=0"
 
 pub struct ReleaseOptions {
+    pub metadata_key: str = ""
+    pub metadata_pub: str = ""
     pub channel: str
     pub profile: str
     pub build_num: u64
@@ -97,6 +99,7 @@ pub struct ReleaseResult {
     pub release_json_sha256: str
     pub release_json_size: u64
     pub pointer_json_path: str
+    pub signed_pointer_path: str = ""
     pub uploads: Vec<PlannedUpload>
     pub steps: Vec<str>
     pub dry_run: bool
@@ -808,6 +811,7 @@ pub fn release_result_to_json(r: ReleaseResult) -> str {
     w.field_u64("dmg_size", r.dmg_size)
     w.field_str("release_json_path", r.release_json_path)
     w.field_str("pointer_json_path", r.pointer_json_path)
+    if !r.signed_pointer_path.is_empty() { w.field_str("signed_pointer_path", r.signed_pointer_path) }
 
     w.key("deltas")
     w.begin_array()
@@ -908,6 +912,10 @@ pub fn run_release_with_hdiff(
 ) -> ReleaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
     let opts = options
     report(.Stage("Checking release settings"))
+    if opts.metadata_key.is_empty() != opts.metadata_pub.is_empty() {
+        fail pack_err(.Signing, "supply both metadata key paths")
+    }
+    let signed_channel = !opts.metadata_key.is_empty()
     let profile_name = if opts.profile.len() > 0u64 { opts.profile.clone() } else { opts.channel.clone() }
     let has_matching_profile = false
     for i in 0u64..raw_cfg.profiles.len() {
@@ -940,7 +948,22 @@ pub fn run_release_with_hdiff(
     let target = if opts.target.len() > 0u64 { opts.target.clone() } else { "aarch64-macos" }
     let out_dir = if opts.out_dir.len() > 0u64 { opts.out_dir.clone() } else { "dist" }
 
-    let cache_dir = cache_channel_dir(cfg.base_dir, channel)
+    let signed_path = std.path.join(out_dir, "latest.signed.json")
+    let channel_dir = cache_channel_dir(cfg.base_dir, channel)
+    let marker = std.path.join(channel_dir, "signed-channel")
+    if !signed_channel {
+        for path in [marker.clone(), signed_path.clone()] {
+            let exists = std.sys.Fs.exists(path) catch { e => { fail io_err("check signed channel", e) } }
+            if exists { fail pack_err(.Signing, "this channel requires --metadata-key and --metadata-pub") }
+        }
+    }
+    // Never re-sign an unsigned or unpublished cached app under a new channel identity.
+    let cache_scope = if signed_channel {
+        let destination = if opts.upload { "${cfg.remote.endpoint}/${cfg.remote.bucket}/${cfg.remote.prefix}" } else { "local" }
+        let scope = sha256_bytes_hex(std.bytes.of_str("${cfg.app}\n$channel\n$target\n$destination\n${cfg.updates.url}"))
+        "$channel/signed-$scope"
+    } else { channel.clone() }
+    let cache_dir = cache_channel_dir(cfg.base_dir, cache_scope)
     let prior_builds = load_cached_builds(cache_dir)
 
     let build_num: u64 = if opts.build_num > 0u64 {
@@ -950,7 +973,7 @@ pub fn run_release_with_hdiff(
     } else if component_only && target_components.len() > 0u64 {
         let max_cb: u64 = 0u64
         for i in 0u64..target_components.len() {
-            let cdir = cache_component_dir(cfg.base_dir, channel, target_components[i].id)
+            let cdir = cache_component_dir(cfg.base_dir, cache_scope, target_components[i].id)
             let cprev = load_cached_component_builds(cdir, target_components[i].id)
             if cprev.len() > 0u64 && cprev[0u64].build > max_cb {
                 max_cb = cprev[0u64].build
@@ -1012,6 +1035,7 @@ pub fn run_release_with_hdiff(
         steps.push("write $release_json_path & $pointer_json_path")
     }
 
+    if signed_channel { steps.push("sign and verify $signed_path with minisign") }
     let rel_base = "${cfg.app}/releases/$build_num"
     let ch_base = "${cfg.app}/$channel"
 
@@ -1094,6 +1118,10 @@ pub fn run_release_with_hdiff(
                     uploaded: false
                 })
             }
+            if signed_channel {
+                let k_signed = join_remote_key(cfg.remote.prefix, "$ch_base/latest.signed.json")
+                planned_uploads.push(PlannedUpload { local_path: signed_path.clone(), remote_key: k_signed.clone(), url: public_url_for_key(cfg, k_signed), content_type: "application/json", cache_control: CACHE_MUTABLE, uploaded: false })
+            }
             let k_ptr = join_remote_key(cfg.remote.prefix, "$ch_base/latest.json")
             planned_uploads.push(PlannedUpload {
                 local_path: pointer_json_path.clone()
@@ -1128,6 +1156,7 @@ pub fn run_release_with_hdiff(
             release_json_sha256: ""
             release_json_size: 0u64
             pointer_json_path: pointer_json_path
+            signed_pointer_path: if signed_channel { signed_path.clone() } else { "" }
             uploads: move planned_uploads
             steps: move steps
             dry_run: true
@@ -1135,6 +1164,11 @@ pub fn run_release_with_hdiff(
     }
 
     // --- Live execution ---
+    if signed_channel {
+        check_key_location(cfg, out_dir, opts.metadata_key)?
+        if component_only { fail pack_err(.Signing, "sign a full release including components, not an inherited partial feed") }
+        if prior_builds.len() > 0u64 && prior_builds[0].build >= build_num { fail pack_err(.Signing, "signed channel build must increase") }
+    }
     std.sys.Fs.make_dir_all(out_dir) catch { e => { fail io_err("mkdir $out_dir", e) } }
     std.sys.Fs.make_dir_all(cache_dir) catch { e => { fail io_err("mkdir $cache_dir", e) } }
 
@@ -1165,6 +1199,7 @@ pub fn run_release_with_hdiff(
         build_with_progress(cfg, report)?
     }
 
+    let pending_log: Vec<u8> = []
     let full_sha_hex = ""
     let full_size: u64 = 0u64
     let tree_sha_hex = ""
@@ -1346,7 +1381,6 @@ pub fn run_release_with_hdiff(
         rel_size = rel_bytes.len()
         write_file_mode(release_json_path, rel_bytes.view_of(), 0o644u32)?
 
-        save_cached_build(cache_dir, build_num, tree_sha_hex, rel_sha, rel_size, built.app_path)?
 
         let k_full = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name")
         let k_sha = join_remote_key(cfg.remote.prefix, "$rel_base/$full_name.sha256")
@@ -1389,7 +1423,7 @@ pub fn run_release_with_hdiff(
             log = log.with(ReleaseNote { build: build_num, version: cfg.version.clone(), issued_at: format_rfc3339_utc_secs(std.time.wall_ns() / 1_000_000_000i64), text: opts.notes.trim() })
         }
         let log_bytes = std.bytes.of_str(std.json.encode(log))
-        write_file_mode(log_path, log_bytes.view_of(), 0o644u32)?
+        pending_log = log_bytes.clone()
         let log_out = std.path.join(out_dir, "changelog.json")
         write_file_mode(log_out, log_bytes.view_of(), 0o644u32)?
         let k_log = join_remote_key(cfg.remote.prefix, "$ch_base/changelog.json")
@@ -1413,7 +1447,10 @@ pub fn run_release_with_hdiff(
     // --- 7. Per-component independent build, sign, archive & delta ---
     // One that is no longer in the config is not offered any more.
     let channel_comp_entries: Vec<ComponentManifestEntry> = []
-    for e in load_prior_channel_components(cache_dir, allow_loopback) { if cfg.components.any(|c: ComponentSpec| c.id == e.id) { channel_comp_entries.push(e.clone()) } }
+    if !signed_channel {
+        for e in load_prior_channel_components(cache_dir, allow_loopback) { if cfg.components.any(|c: ComponentSpec| c.id == e.id) { channel_comp_entries.push(e.clone()) } }
+    }
+    let pending_components: Vec<(str, str, bool)> = []
     let produced_components: Vec<ProducedComponentRelease> = []
     let max_deltas = cfg.updates.deltas.to_u64()
 
@@ -1430,7 +1467,7 @@ pub fn run_release_with_hdiff(
 
         report(.Stage("Checking component ${cs.id}"))
         let source_sha = sha256_file_hex(src_path)?
-        let comp_cache = cache_component_dir(cfg.base_dir, channel, cs.id)
+        let comp_cache = cache_component_dir(cfg.base_dir, cache_scope, cs.id)
         let prior_comp_builds = load_cached_component_builds(comp_cache, cs.id)
 
         // Skip unchanged components only when signing mode, notarization, entitlements, and upload status match.
@@ -1444,7 +1481,7 @@ pub fn run_release_with_hdiff(
                latest_prev.notarized == opts.notarize &&
                latest_prev.entitlements_sha256 == ent_sha &&
                latest_prev.sign_as_app == cs.sign_as_app &&
-               upload_ok {
+               upload_ok && channel_comp_entries.any(|e: ComponentManifestEntry| e.id == cs.id && e.build == latest_prev.build && e.sha256 == latest_prev.archive_sha256) {
                 produced_components.push(ProducedComponentRelease {
                     id: cs.id.clone()
                     build: latest_prev.build
@@ -1596,25 +1633,7 @@ pub fn run_release_with_hdiff(
             dc += 1u64
         }
 
-        save_cached_component_build(
-            comp_cache,
-            cs.id,
-            comp_build,
-            cfg.version,
-            source_sha,
-            binary_sha,
-            c_arc_sha,
-            c_arc_size,
-            cs.protocol_ver,
-            cs.restart,
-            c_full_url,
-            signed_bin,
-            signing_label,
-            opts.notarize,
-            ent_sha,
-            cs.sign_as_app,
-            false,
-        )?
+        pending_components.push((cs.id.clone(), source_sha.clone(), cs.sign_as_app))
 
         upsert_component_entry(
             mut channel_comp_entries,
@@ -1661,21 +1680,22 @@ pub fn run_release_with_hdiff(
         app_summary_opt,
         channel_comp_entries.view_of(),
     )
+    if signed_channel {
+        report(.Stage("Signing and verifying channel metadata"))
+        let envelope = sign_metadata(unified_json, opts.metadata_key, opts.metadata_pub)?
+        write_file_mode(marker, std.bytes.of_str("signed\n"), 0o600u32)?
+        write_file_mode(signed_path, std.bytes.of_str(envelope).view_of(), 0o644u32)?
+    }
     write_file_mode(pointer_json_path, std.bytes.of_str(unified_json).view_of(), 0o644u32)?
-    let state_path = std.path.join(cache_dir, "latest-state.json")
-    write_file_mode(state_path, std.bytes.of_str(unified_json).view_of(), 0o644u32)?
-
-    // Only the builds a delta is made from are of use here.
-    let of_use = max_deltas + 1u64
-    prune_cached(load_cached_builds(cache_dir).map(|b: CachedBuild| path_dirname(b.app_dir)), of_use)
-    for cs in target_components { prune_cached(load_cached_component_builds(cache_component_dir(cfg.base_dir, channel, cs.id), cs.id).map(|b: CachedComponentBuild| path_dirname(b.bin_path)), of_use) }
-
     // --- 9. Optional S3/R2 upload (immutable artifacts first, mutable pointers LAST) ---
     let uploads: Vec<PlannedUpload> = []
     if opts.upload {
         let s3_creds = s3_creds_from_env()?
         if !component_only && opts.make_dmg {
             upload_queue.push((dmg_path.clone(), join_remote_key(cfg.remote.prefix, "$ch_base/$dmg_file_name"), "application/x-apple-diskimage", CACHE_MUTABLE))
+        }
+        if signed_channel {
+            upload_queue.push((signed_path.clone(), join_remote_key(cfg.remote.prefix, "$ch_base/latest.signed.json"), "application/json", CACHE_MUTABLE))
         }
         upload_queue.push((pointer_json_path.clone(), join_remote_key(cfg.remote.prefix, "$ch_base/latest.json"), "application/json", CACHE_MUTABLE))
 
@@ -1701,15 +1721,6 @@ pub fn run_release_with_hdiff(
             })
         }
         steps.push("uploaded ${uploads.len()} artifacts to ${cfg.remote.endpoint}/${cfg.remote.bucket}")
-        // Mark newly built components as uploaded only after all uploads succeed.
-        for pc in produced_components {
-            if pc.skipped_unchanged { continue }
-            let comp_cache = cache_component_dir(cfg.base_dir, channel, pc.id)
-            let meta_path = std.path.join(std.path.join(comp_cache, "build-${pc.build}"), "meta.json")
-            let maybe_text: Option<str> = try std.sys.Fs.read_text(meta_path); let .Some(text) = maybe_text else { continue }
-            let updated = text.replace("\"uploaded\":false", "\"uploaded\":true")
-            let _ = try write_file_mode(meta_path, std.bytes.of_str(updated).view_of(), 0o644u32)
-        }
         if cfg.updates.keep > 0u32 {
             let pointer = std.sys.Fs.read_text(pointer_json_path) catch { _ => { fail pack_err(.Io, "read $pointer_json_path") } }
             report(.Stage("Removing obsolete releases"))
@@ -1719,6 +1730,28 @@ pub fn run_release_with_hdiff(
             if failed > 0u64 { steps.push("$failed old files could not be deleted, the next release tries again") }
         }
     }
+
+    // Do not advance the local base while signing or publication can still fail.
+    if !component_only {
+        save_cached_build(cache_dir, build_num, tree_sha_hex, rel_sha, rel_size, app_path)?
+        write_file_mode(std.path.join(cache_dir, "changelog.json"), pending_log.view_of(), 0o644u32)?
+    }
+    for pc in produced_components {
+        if pc.skipped_unchanged { continue }
+        for pending in pending_components {
+            if pending.0 != pc.id { continue }
+            let cache = cache_component_dir(cfg.base_dir, cache_scope, pc.id)
+            save_cached_component_build(cache, pc.id, pc.build, cfg.version, pending.1, pc.binary_sha256, pc.archive_sha256, pc.archive_size,
+                pc.protocol_ver, pc.restart, pc.full_url, pc.binary_path, signing_label, opts.notarize, ent_sha, pending.2, opts.upload)?
+        }
+    }
+    let state_path = std.path.join(cache_dir, "latest-state.json")
+    write_file_mode(state_path, std.bytes.of_str(unified_json).view_of(), 0o644u32)?
+
+    // Only the builds a delta is made from are of use here.
+    let of_use = max_deltas + 1u64
+    prune_cached(load_cached_builds(cache_dir).map(|b: CachedBuild| path_dirname(b.app_dir)), of_use)
+    for cs in target_components { prune_cached(load_cached_component_builds(cache_component_dir(cfg.base_dir, cache_scope, cs.id), cs.id).map(|b: CachedComponentBuild| path_dirname(b.bin_path)), of_use) }
 
     ReleaseResult {
         app_id: cfg.app.clone()
@@ -1743,6 +1776,7 @@ pub fn run_release_with_hdiff(
         release_json_sha256: rel_sha
         release_json_size: rel_size
         pointer_json_path: pointer_json_path
+            signed_pointer_path: if signed_channel { signed_path.clone() } else { "" }
         uploads: move uploads
         steps: move steps
         dry_run: false

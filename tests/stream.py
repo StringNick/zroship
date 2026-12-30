@@ -130,6 +130,28 @@ def check(exe: Path, root: Path) -> None:
     assert "resume" in phases and "verify" in phases and phases[-1] == "publish"
     assert out.read_bytes() == sparse
 
+    # Simulate a stop just after link() but before unlink(). A retry must
+    # recover only the expected verified pair, never a symlink or third link.
+    stage.hardlink_to(out)
+    third = root / "third"
+    third.hardlink_to(out)
+    run("apply", old, patch, "-o", out, "--resume", stage, reject=True)
+    assert out.stat().st_nlink == 3
+    third.unlink()
+    alias = root / "alias"
+    alias.symlink_to(stage)
+    run("apply", old, patch, "-o", out, "--resume", alias, reject=True)
+    assert alias.is_symlink() and out.stat().st_nlink == 2
+    stage.write_bytes(flip_byte(sparse, 3))
+    run("apply", old, patch, "-o", out, "--resume", stage, reject=True)
+    assert out.stat().st_nlink == 2
+    stage.write_bytes(sparse)
+    run("apply", old, patch, "-o", out, "--resume", stage)
+    assert not stage.exists() and out.stat().st_nlink == 1
+    assert out.read_bytes() == sparse
+    run("apply", old, patch, "-o", out, "--resume", stage, reject=True)
+    assert not stage.exists()
+
     bad_stage = root / "bad.stage"
     corrupt_prefix = flip_byte(sparse[:prefix_len], 100)
     bad_stage.write_bytes(corrupt_prefix)

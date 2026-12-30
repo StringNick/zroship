@@ -21,6 +21,21 @@ def flip_byte(data: bytes, index: int) -> bytes:
 
 
 def check(exe, root, consumer):
+    for cmd in ('delta', 'stream', 'pack', 'release', 'assets', 'dmg', 'install-local'):
+        for flag in ('--help', '-h'):
+            info = subprocess.run([exe, cmd, flag], check=True, capture_output=True, text=True)
+            assert f'zroship {cmd} ' in info.stdout and not info.stderr
+    duplicate = subprocess.run([exe, 'release', '--out', 'first', '--out', 'second'], capture_output=True)
+    assert duplicate.returncode == 2 and b'duplicate flag: --out' in duplicate.stderr
+    (root / 'base').write_bytes(b'base')
+    (root / 'target').write_bytes(b'fresh')
+    subprocess.run([exe, 'stream', 'create', 'base', 'target', '--block', '65536', '-o', 'stream'],
+                   check=True, cwd=root)
+    events = subprocess.run([exe, 'stream', 'apply', 'base', 'stream', '--events', '--resume',
+                             'partial', '-o', 'restored'], check=True, cwd=root, capture_output=True)
+    assert json.loads(events.stdout.splitlines()[-1])['phase'] == 'publish'
+    assert (root / 'restored').read_bytes() == b'fresh'
+
     def run(*args, reject=False):
         result = subprocess.run([exe, "delta", *args], cwd=root, capture_output=True,
                                 text=True, timeout=30)

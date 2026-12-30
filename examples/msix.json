@@ -1,0 +1,5 @@
+{
+  "binary": "build/Demo.exe", "identifier": "org.example.demo", "title": "Demo",
+  "publisher": "CN=Example", "publisher_name": "Example", "version": "1.0.0.0",
+  "logo": "art/logo150.png", "small_logo": "art/logo44.png", "store_logo": "art/logo50.png"
+}

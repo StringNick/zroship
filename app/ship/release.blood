@@ -1,5 +1,22 @@
 namespace zroship
 
+const PACK_HELP: str = "usage: zroship pack --config <path> [--platform macos|windows] [--arch x64|arm64] [--profile local|canary|stable] [--out <dir>] [--identity <cert> | --ad-hoc] [--no-build] [--dry-run]"
+const INSTALL_LOCAL_HELP: str = "usage: zroship install-local --config <path> [--profile local|canary|stable] [--dest /Applications] [--identity <cert> | --ad-hoc] [--open] [--no-build] [--dry-run]"
+const DMG_HELP: str = "usage: zroship dmg --config <path> --app <path.app> --out <path.dmg> [--profile <name>] [--identity <cert> | --ad-hoc] [--dry-run]"
+const RELEASE_HELP: str = "usage: zroship release --config <path> --channel <canary|stable> [--profile <name>] [--build-num <N>] [--out <dir>] [--component <id|all>]... [--notes <file>] [--metadata-key <secret-path> --metadata-pub <public-path>] [--notarize] [--upload] [--dmg] [--no-build] [--identity <cert> | --ad-hoc] [--dry-run] [--quiet | --verbose]"
+const ASSETS_HELP: str = "usage: zroship assets --config <path> --platform <macos|windows|linux|ios|android|all> --out <dir> [--profile <name>]"
+
+fn command_help(cmd: str) -> str {
+    match cmd {
+        "pack" => PACK_HELP
+        "install-local" => INSTALL_LOCAL_HELP
+        "dmg" => DMG_HELP
+        "release" => RELEASE_HELP
+        "assets" => ASSETS_HELP
+        _ => ""
+    }
+}
+
 fn flag_str(args: [str], flag: str, default_v: str) -> str {
     let i: u64 = 1u64
     while i + 1u64 < args.len() {
@@ -43,10 +60,11 @@ fn validate_flags(args: [str], value_flags: [str], bool_flags: [str]) -> Result<
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
+        if a != "--component" && contains_str(args[1u64..i], a) { return .Err("duplicate flag: $a") }
         if contains_str(bool_flags, a) {
             i += 1u64
         } else if contains_str(value_flags, a) {
-            if i + 1u64 >= args.len() {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
                 return .Err("missing value for flag: $a")
             }
             i += 2u64
@@ -95,10 +113,9 @@ fn write_json_str_array(mut w: std.json.Writer, key: str, items: [str]) {
     w.end_array()
 }
 
-fn print_out(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
-        std.sys.IoError { .. } => { assert false },
-    }
+fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch { std.sys.IoError { .. } => { return 1u8 } }
+    0u8
 }
 
 fn print_err(s: str) needs { std.sys.Stdio } {
@@ -111,7 +128,7 @@ fn run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env,
     }
     let config_path = flag_str(args, "--config", "")
     if config_path.len() == 0u64 {
-        print_err("usage: zroship pack --config <path> [--platform macos|windows] [--arch x64|arm64] [--profile local|canary|stable] [--out <dir>] [--identity <cert> | --ad-hoc] [--no-build] [--dry-run]")
+        print_err(PACK_HELP)
         return 2u8
     }
     let platform = flag_str(args, "--platform", "macos")
@@ -159,9 +176,8 @@ fn run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env,
         for i in 0u64..res.resources.len() { w.str(res.resources[i]) }
         w.end_array()
         w.end_object()
-        print_out(w.finish())
-        print_out("\n")
-        return 0u8
+        if print_out(w.finish()) != 0u8 { return 1u8 }
+        return print_out("\n")
     }
     if platform != "macos" {
         print_err("invalid --platform value (expected macos|windows)")
@@ -191,9 +207,8 @@ fn run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env,
     for i in 0u64..res.resources.len() { w.str(res.resources[i]) }
     w.end_array()
     w.end_object()
-    print_out(w.finish())
-    print_out("\n")
-    0u8
+    if print_out(w.finish()) != 0u8 { return 1u8 }
+    return print_out("\n")
 }
 
 fn run_install_local(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
@@ -203,7 +218,7 @@ fn run_install_local(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std
     }
     let config_path = flag_str(args, "--config", "")
     if config_path.len() == 0u64 {
-        print_err("usage: zroship install-local --config <path> [--profile local|canary|stable] [--dest /Applications] [--identity <cert> | --ad-hoc] [--open] [--no-build] [--dry-run]")
+        print_err(INSTALL_LOCAL_HELP)
         return 2u8
     }
     let profile = flag_str(args, "--profile", "local")
@@ -251,9 +266,8 @@ fn run_install_local(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std
     w.field_str("signing", ship_release.signing_mode_label(res.signing))
     w.field_bool("launched", res.launched)
     w.end_object()
-    print_out(w.finish())
-    print_out("\n")
-    0u8
+    if print_out(w.finish()) != 0u8 { return 1u8 }
+    return print_out("\n")
 }
 
 fn run_dmg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
@@ -265,7 +279,7 @@ fn run_dmg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, 
     let app_path = flag_str(args, "--app", "")
     let out_dmg = flag_str(args, "--out", "")
     if config_path.len() == 0u64 || app_path.len() == 0u64 || out_dmg.len() == 0u64 {
-        print_err("usage: zroship dmg --config <path> --app <path.app> --out <path.dmg> [--profile <name>] [--identity <cert> | --ad-hoc] [--dry-run]")
+        print_err(DMG_HELP)
         return 2u8
     }
     let profile = flag_str(args, "--profile", "")
@@ -302,13 +316,12 @@ fn run_dmg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, 
     w.field_u64("size", res.size)
     w.field_str("signing", ship_release.signing_mode_label(res.signing))
     w.end_object()
-    print_out(w.finish())
-    print_out("\n")
-    0u8
+    if print_out(w.finish()) != 0u8 { return 1u8 }
+    return print_out("\n")
 }
 
 fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, HDiffC } {
-    if validate_flags(args, ["--config", "--channel", "--profile", "--build-num", "--out", "--target", "--component", "--notes", "--version", "--identity"], ["--notarize", "--upload", "--dmg", "--no-build", "--ad-hoc", "--dry-run", "--quiet", "--verbose"]) is .Err(msg) {
+    if validate_flags(args, ["--config", "--channel", "--profile", "--build-num", "--out", "--target", "--component", "--notes", "--version", "--identity", "--metadata-key", "--metadata-pub"], ["--notarize", "--upload", "--dmg", "--no-build", "--ad-hoc", "--dry-run", "--quiet", "--verbose"]) is .Err(msg) {
         print_err(msg)
         return 2u8
     }
@@ -321,7 +334,7 @@ fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     let config_path = flag_str(args, "--config", "")
     let channel = flag_str(args, "--channel", "")
     if config_path.len() == 0u64 || channel.len() == 0u64 {
-        print_err("usage: zroship release --config <path> --channel <canary|stable> [--profile <name>] [--build-num <N>] [--out <dir>] [--component <id|all>]... [--notes <file>] [--notarize] [--upload] [--dmg] [--no-build] [--identity <cert> | --ad-hoc] [--dry-run] [--quiet | --verbose]")
+        print_err(RELEASE_HELP)
         return 2u8
     }
     let profile = flag_str(args, "--profile", "")
@@ -346,7 +359,15 @@ fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     let raw_cfg = ship_release.load_pack_config(config_path) catch {
         err => { print_err("release config failed: ${err.message}"); return 1u8 }
     }
+    let secret = flag_str(args, "--metadata-key", "")
+    let public_key = flag_str(args, "--metadata-pub", "")
+    if (flag_has(args, "--metadata-key") || flag_has(args, "--metadata-pub")) && (secret.is_empty() || public_key.is_empty()) {
+        print_err("set both --metadata-key and --metadata-pub")
+        return 2u8
+    }
     let opts = ship_release.ReleaseOptions {
+        metadata_key: secret
+        metadata_pub: public_key
         channel: channel
         profile: profile
         build_num: build_num
@@ -370,9 +391,8 @@ fn run_release_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     } catch {
         err => { print_err("release failed: ${err.message}"); return 1u8 }
     }
-    print_out(ship_release.release_result_to_json(res))
-    print_out("\n")
-    0u8
+    if print_out(ship_release.release_result_to_json(res)) != 0u8 { return 1u8 }
+    return print_out("\n")
 }
 
 fn run_assets_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -385,7 +405,7 @@ fn run_assets_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let out_dir = flag_str(args, "--out", "")
     let profile = flag_str(args, "--profile", "")
     if config_path.len() == 0u64 || out_dir.len() == 0u64 {
-        print_err("usage: zroship assets --config <path> --platform <macos|windows|linux|ios|android|all> --out <dir> [--profile <name>]")
+        print_err(ASSETS_HELP)
         return 2u8
     }
     let raw_cfg = ship_release.load_pack_config(config_path) catch {
@@ -408,7 +428,6 @@ fn run_assets_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for i in 0u64..res.files.len() { w.str(res.files[i]) }
     w.end_array()
     w.end_object()
-    print_out(w.finish())
-    print_out("\n")
-    0u8
+    if print_out(w.finish()) != 0u8 { return 1u8 }
+    return print_out("\n")
 }

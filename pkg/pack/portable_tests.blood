@@ -1,0 +1,250 @@
+namespace ship_pack
+
+fn sample_linux_cfg() -> LinuxInstaller {
+    LinuxInstaller {
+        binary: "build/demo",
+        package: "demo",
+        title: "Demo App",
+        version: "1.0.0",
+        architecture: "amd64",
+        maintainer: "Demo <demo@example.org>",
+        icon: "art/icon.png",
+    }
+}
+
+test "portable architecture mapping accepts amd64 and arm64 only" {
+    assert(portable_arch("amd64")? == "x86_64")
+    assert(portable_arch("arm64")? == "aarch64")
+    assert((try portable_arch("i386")).is_err())
+    assert((try portable_arch("x86_64")).is_err())
+    assert((try portable_arch("")).is_err())
+}
+
+test "portable identifier and version validation blocks unsafe values" {
+    assert(portable_id("demo"))
+    assert(portable_id("my-app.1+foo"))
+    assert(!portable_id("a"))
+    assert(!portable_id("../demo"))
+    assert(!portable_id("demo/bin"))
+    assert(!portable_id("a..b"))
+    assert(!portable_id("demo."))
+    assert(!portable_id("demo-"))
+    assert(!portable_id("-demo"))
+    assert(!portable_id("Demo"))
+    assert(!portable_id("demo%x"))
+    let too_long = ""
+    for _ in 0u64..93u64 { too_long.push("a") }
+    assert(!portable_id(too_long))
+
+    assert(portable_version("1.0.0", true))
+    assert(portable_version("1.0.0", false))
+    assert(portable_version("1.0.0~rc1", false))
+    assert(portable_version("1.0.0+build1", false))
+    assert(portable_version("1.0.0-rc1", true))
+    assert(!portable_version("1.0.0-rc1", false))
+    assert(!portable_version("1..0", true))
+    assert(!portable_version("1.0.", true))
+    assert(!portable_version("1.0-", true))
+    assert(!portable_version("rc1", true))
+    assert(!portable_version("1.0%1", false))
+}
+
+test "portable_line rejects control chars, backslashes, and RPM macro markers" {
+    assert(portable_line("Demo 100% Pure", false))
+    assert(!portable_line("Demo 100% Pure", true))
+    assert(!portable_line("Demo %(id)", true))
+    assert(!portable_line("Demo %{?_topdir}", true))
+    assert(!portable_line("#comment", true))
+    assert(!portable_line("  #comment", true))
+    assert(!portable_line("Demo\nExec=evil", false))
+    assert(!portable_line("Demo\rEvil", true))
+    assert(!portable_line("Demo\\Evil", false))
+    assert(!portable_line("   ", false))
+}
+
+test "rpm_safe_path accepts normal temp paths and rejects metacharacters" {
+    assert(rpm_safe_path("/tmp/ship-pack-123-0"))
+    assert(!rpm_safe_path(""))
+    assert(!rpm_safe_path("/tmp/has space"))
+    assert(!rpm_safe_path("/tmp/has%macro"))
+    assert(!rpm_safe_path("/tmp/$(id)"))
+    assert(!rpm_safe_path("/tmp/`id`"))
+    assert(!rpm_safe_path("/tmp/a;b"))
+    assert(!rpm_safe_path("/tmp/a'b"))
+    assert(!rpm_safe_path("/tmp/a\"b"))
+    assert(!rpm_safe_path("/tmp/{a}"))
+    assert(!rpm_safe_path("/tmp/a\\b"))
+}
+
+test "appimage desktop entry and AppRun use validated metadata and safe quoting" {
+    let cfg = sample_linux_cfg()
+    let entry = appimage_desktop_entry(cfg)?
+    assert(entry.contains("[Desktop Entry]\n"))
+    assert(entry.contains("Type=Application\n"))
+    assert(entry.contains("Name=Demo App\n"))
+    assert(entry.contains("Exec=demo\n"))
+    assert(entry.contains("Icon=demo\n"))
+    assert(entry.contains("Categories=Utility;\n"))
+    assert(entry.contains("Terminal=false\n"))
+    assert(entry.contains("X-AppImage-Version=1.0.0\n"))
+
+    let apprun = appimage_apprun("demo")?
+    assert(apprun.starts_with("#!/bin/sh\n"))
+    assert(apprun.contains("set -eu\n"))
+    assert(apprun.contains(r#"readlink -f -- "$0""#))
+    assert(apprun.contains(r#"exec "$HERE/usr/bin/demo" "$@""#))
+    assert(apprun.ends_with("\n"))
+
+    let bad = sample_linux_cfg()
+    bad.title = "Demo\nExec=/bin/sh"
+    assert((try appimage_desktop_entry(bad)).is_err())
+    assert((try appimage_apprun("../demo")).is_err())
+}
+
+test "rpm spec and desktop entry isolate user paths and block macro injection" {
+    let cfg = sample_linux_cfg()
+    cfg.binary = "secret/%(id).bin"
+    cfg.icon = "secret/%(touch pwn).png"
+    let entry = rpm_desktop_entry(cfg)?
+    assert(entry.contains("Exec=/usr/bin/demo\n"))
+    assert(entry.contains("Categories=Utility;\n"))
+    assert(entry.contains("Icon=demo\n"))
+
+    let spec = rpm_spec(cfg, "x86_64")?
+    assert(spec.contains("%global debug_package %{nil}\n"))
+    assert(spec.contains("%global __os_install_post %{nil}\n"))
+    assert(spec.contains("%global _build_id_links none\n"))
+    assert(spec.contains("Name: demo\n"))
+    assert(spec.contains("Version: 1.0.0\n"))
+    assert(spec.contains("Release: 1\n"))
+    assert(spec.contains("License: Unspecified\n"))
+    assert(spec.contains("AutoReqProv: no\n"))
+    assert(spec.contains("BuildArch: x86_64\n"))
+    assert(spec.contains("%{_sourcedir}/demo.bin"))
+    assert(spec.contains("%{_sourcedir}/demo.png"))
+    assert(spec.contains("/usr/share/pixmaps/demo.png\n"))
+    assert(!spec.contains("secret/"))
+    assert(!spec.contains("%(id)"))
+    assert(!spec.contains("touch pwn"))
+
+    let no_icon = sample_linux_cfg()
+    no_icon.icon = ""
+    let plain_entry = rpm_desktop_entry(no_icon)?
+    assert(!plain_entry.contains("Icon="))
+    let plain_spec = rpm_spec(no_icon, "aarch64")?
+    assert(plain_spec.contains("BuildArch: aarch64\n"))
+    assert(!plain_spec.contains("pixmaps"))
+    assert(!plain_spec.contains(".png"))
+
+    let bad_macro = sample_linux_cfg()
+    bad_macro.title = "Demo %{expand:%(id)}"
+    assert((try rpm_spec(bad_macro, "x86_64")).is_err())
+    assert((try rpm_desktop_entry(bad_macro)).is_err())
+
+    let bad_maint = sample_linux_cfg()
+    bad_maint.maintainer = "Demo <a@b.c> %(id)"
+    assert((try rpm_spec(bad_maint, "x86_64")).is_err())
+
+    let bad_ver = sample_linux_cfg()
+    bad_ver.version = "1.0.0-1"
+    assert((try rpm_spec(bad_ver, "x86_64")).is_err())
+
+    let bad_comment = sample_linux_cfg()
+    bad_comment.title = "#comment"
+    assert((try rpm_spec(bad_comment, "x86_64")).is_err())
+
+    assert((try rpm_spec(sample_linux_cfg(), "amd64")).is_err())
+}
+
+test "build_appimage and build_rpm validate inputs and refuse output clobber" {
+    provide { std.sys.Host } {
+        let root = create_private_temp_dir()?
+        let res = try {
+            let bin = std.path.join(root, "demo")
+            let icon = std.path.join(root, "icon.png")
+            write_file_create_new(bin, std.bytes.of_str("bin"), 0o755u32)?
+            write_file_create_new(icon, std.bytes.of_str("png"), 0o644u32)?
+
+            let existing_ai = std.path.join(root, "keep.AppImage")
+            let existing_rpm = std.path.join(root, "keep.rpm")
+            write_file_create_new(existing_ai, std.bytes.of_str("keep-ai"), 0o644u32)?
+            write_file_create_new(existing_rpm, std.bytes.of_str("keep-rpm"), 0o644u32)?
+
+            let cfg = LinuxInstaller {
+                binary: bin.clone(),
+                package: "demo",
+                title: "Demo App",
+                version: "1.0.0",
+                architecture: "amd64",
+                maintainer: "Demo <demo@example.org>",
+                icon: icon.clone(),
+            }
+
+            match try build_appimage(cfg, existing_ai) {
+                .Ok(_) => { fail pack_err(.Config, "expected OutputExists for AppImage") }
+                .Err(e) => { assert(e.kind == .OutputExists) }
+            }
+            let ai_kept = std.sys.Fs.read_text(existing_ai) catch {
+                std.sys.IoError { kind, .. } => { fail pack_err(.Io, "read kept AppImage: $kind") }
+                std.Malformed => { fail pack_err(.Io, "kept AppImage is not valid UTF-8") }
+            }
+            assert(ai_kept == "keep-ai")
+
+            match try build_rpm(cfg, existing_rpm) {
+                .Ok(_) => { fail pack_err(.Config, "expected OutputExists for RPM") }
+                .Err(e) => { assert(e.kind == .OutputExists) }
+            }
+            let rpm_kept = std.sys.Fs.read_text(existing_rpm) catch {
+                std.sys.IoError { kind, .. } => { fail pack_err(.Io, "read kept RPM: $kind") }
+                std.Malformed => { fail pack_err(.Io, "kept RPM is not valid UTF-8") }
+            }
+            assert(rpm_kept == "keep-rpm")
+
+            let bad_suffix = std.path.join(root, "bad.deb")
+            match try build_appimage(cfg, bad_suffix) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for bad AppImage suffix") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            match try build_rpm(cfg, std.path.join(root, ".rpm")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for bare .rpm") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            match try build_appimage(cfg, std.path.join(root, ".AppImage")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for bare .AppImage") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+
+            let no_icon = cfg.clone()
+            no_icon.icon = ""
+            match try build_appimage(no_icon, std.path.join(root, "noicon.AppImage")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for AppImage without icon") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+
+            let macro_cfg = cfg.clone()
+            macro_cfg.title = "Demo %(id)"
+            match try build_rpm(macro_cfg, std.path.join(root, "macro.rpm")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for RPM macro injection") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+
+            let dir_bin = cfg.clone()
+            dir_bin.binary = root.clone()
+            match try build_appimage(dir_bin, std.path.join(root, "dir.AppImage")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for directory binary in AppImage") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+            match try build_rpm(dir_bin, std.path.join(root, "dir.rpm")) {
+                .Ok(_) => { fail pack_err(.Config, "expected Config for directory binary in RPM") }
+                .Err(e) => { assert(e.kind == .Config) }
+            }
+
+            assert((try std.sys.Fs.lstat(std.path.join(root, "noicon.AppImage"))).is_err())
+            assert((try std.sys.Fs.lstat(std.path.join(root, "macro.rpm"))).is_err())
+            assert((try std.sys.Fs.lstat(std.path.join(root, "dir.AppImage"))).is_err())
+            assert((try std.sys.Fs.lstat(std.path.join(root, "dir.rpm"))).is_err())
+        }
+        std.sys.Fs.remove_tree(root)?
+        res?
+    }
+}

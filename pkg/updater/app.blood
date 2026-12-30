@@ -1,0 +1,238 @@
+namespace ship_updater
+
+/// Headless macOS bundle adapter. Invoke on a worker with exclusive access to the cache and bundles.
+pub struct Updater {
+    pub feed: str
+    pub policy: ship_client.FeedPolicy
+    pub installed: str
+    pub cache: str
+    pub health: ship_install.HealthCheck
+    pub attempts: u32 = 3u32
+    pub development: bool = false
+    pub minimum_build: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Check, Download, Reconstruct, Verify, Activate, Probe, Rollback }
+
+pub struct Event {
+    pub stage: Stage
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResultState {
+    Current
+    Installed { previous_build: u64, build: u64 }
+    RolledBack { failed_build: u64, restored_build: u64 }
+}
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    InvalidPolicy, InvalidLocalApp, Untrusted(ship_client.FeedError), InvalidManifest, StaleBuild,
+    Transfer(ship_install.DownloadError), Package(ship_release.PackError), Io, Cancelled, StageOccupied, RollbackFailed
+}
+
+pub struct Offer {
+    pub build: u64
+    pub version: str
+    pub issued: i64
+    envelope: str
+}
+
+fn has_dotdot_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+fn validate(u: Updater) fails { UpdateError } {
+    if !u.installed.starts_with("/") || !u.installed.ends_with(".app") || has_dotdot_segment(u.installed) ||
+        !u.cache.starts_with("/") || has_dotdot_segment(u.cache) || !u.health.valid() ||
+        u.attempts == 0u32 || u.attempts > 8u32 || u.policy.public_key.len() != 56u64 { fail .InvalidPolicy }
+    let remote = ship_install.parse_url(u.feed) catch { _ => { fail .InvalidPolicy } }
+    if !remote.is_https && !u.development { fail .InvalidPolicy }
+}
+
+fn verified_local_app(u: Updater) -> ship_release.SignedAs needs { std.sys.Process } fails { UpdateError } {
+    let running = ship_release.signed_as(u.installed) catch { _ => { fail .InvalidLocalApp } }
+    if running.installed_build == 0u64 || running.identifier != u.policy.app_id || (running.is_adhoc && !u.development) {
+        fail .InvalidLocalApp
+    }
+    running
+}
+
+fn stage_is_occupied(staged: str) -> bool needs { std.sys.Fs } fails { UpdateError } {
+    let _ = std.sys.Fs.lstat(staged) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return false }
+        _ => { fail .Io }
+    }
+    true
+}
+
+fn checked_staged_parent(installed: str) -> (str, str, std.sys.Stat) needs { std.sys.Fs } fails { UpdateError } {
+    let staged = ship_release.staged_path(installed)
+    let parent = ship_release.path_dirname(installed)
+    if staged.is_empty() || staged == installed || parent.is_empty() ||
+        ship_release.path_dirname(staged) != parent || has_dotdot_segment(staged) {
+        fail .InvalidPolicy
+    }
+    let parent_st = std.sys.Fs.lstat(parent) catch { _ => { fail .Io } }
+    if parent_st.kind != .Dir { fail .StageOccupied }
+    (parent, staged, parent_st)
+}
+
+fn inspect_offer(u: Updater, text: str) -> (ship_release.SignedAs, ship_release.AppPointerSummary, i64)
+    needs { std.sys.Clock, std.sys.Process } fails { UpdateError } {
+    validate(u)?
+    let verified = ship_client.verify_feed(text, u.policy, std.time.wall_ns() / 1000000000i64) catch { e => { fail .Untrusted(e) } }
+    let parsed = ship_release.parse_channel_app_with(verified.json, u.development) catch { _ => { fail .InvalidManifest } }
+    let .Some(summary) = parsed else { fail .InvalidManifest }
+    let running = verified_local_app(u)?
+    if summary.build < running.installed_build || summary.build < u.minimum_build { fail .StaleBuild }
+    if summary.size == 0u64 || summary.size > ship_release.CLIENT_MAX_ARTIFACT_BYTES || summary.unpacked_size > ship_release.CLIENT_MAX_ARTIFACT_BYTES || summary.full_url.is_empty() { fail .InvalidManifest }
+    let _ = ship_client.parse_digest_hex(summary.tree_sha256) catch { _ => { fail .InvalidManifest } }
+    let _ = ship_client.parse_digest_hex(summary.sha256) catch { _ => { fail .InvalidManifest } }
+    (running, summary, verified.issued)
+}
+
+/// An offer is descriptive only. Installation rechecks its original signed bytes and the local build.
+pub fn Updater.check(u: Updater) -> Option<Offer> needs { std.sys.Process, std.sys.Clock } fails { UpdateError } {
+    validate(u)?
+    let text = ship_install.fetch_metadata(u.feed, u.attempts) catch { e => { fail .Transfer(e) } }
+    let (running, summary, issued) = inspect_offer(u, text)?
+    if running.installed_build == summary.build { return .None }
+    .Some(Offer { build: summary.build, version: summary.version, issued: issued, envelope: text })
+}
+
+fn artifact(u: Updater, url: str, hash: str, size: u64, report: (Event) -> bool) -> std.bytes.Bytes
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if size == 0u64 || size > ship_release.CLIENT_MAX_ARTIFACT_BYTES { fail .InvalidManifest }
+    let digest = ship_client.parse_digest_hex(hash) catch { _ => { fail .InvalidManifest } }
+    let path = std.path.join(u.cache, hash)
+    let transfer = ship_install.Download { url: url.clone(), path: path.clone(), sha256: digest, size: size, attempts: u.attempts }
+    ship_install.download(transfer, |done,total| report(Event { stage: .Download, done: done, total: total })) catch {
+        ship_install.DownloadError.Cancelled => { fail .Cancelled }
+        e => { fail .Transfer(e) }
+    }
+    if !report(Event { stage: .Reconstruct }) { fail .Cancelled }
+    std.sys.Fs.read_regular_bounded_nofollow(path, size) catch { _ => { fail .Io } }
+}
+
+fn reconstruct(u: Updater, build: u64, summary: ship_release.AppPointerSummary, report: (Event) -> bool) -> ship_release.AppFiles
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if summary.way_from(build) is .Some(links) {
+        let files = ship_release.AppFiles.read(u.installed) catch { e => { fail .Package(e) } }
+        let current = files.tree_sha256() catch { e => { fail .Package(e) } }
+        if current == links[0].from_tree {
+            for link in links {
+                let data = artifact(u, link.url, link.sha256, link.size, report)?
+                files = (move files).after(link, data.view_of()) catch { e => { fail .Package(e) } }
+            }
+            return files
+        }
+    }
+    let bytes = artifact(u, summary.full_url, summary.sha256, summary.size, report)?
+    ship_release.AppFiles.of_archive(summary, bytes.view_of()) catch { e => { fail .Package(e) } }
+}
+
+/// The previous version or failed candidate stays at `ship_release.staged_path(u.installed)` until explicitly retired.
+pub fn Updater.install(u: Updater, offer: Offer, report: (Event) -> bool) -> ResultState
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let (running, summary, _) = inspect_offer(u, offer.envelope)?
+    if running.installed_build >= summary.build || offer.build != summary.build { fail .StaleBuild }
+    let (_, staged, parent_st) = checked_staged_parent(u.installed)?
+    if stage_is_occupied(staged)? { fail .StageOccupied }
+    install_new(u, running, summary, staged, parent_st, report)?
+}
+
+fn install_new(
+    u: Updater,
+    running: ship_release.SignedAs,
+    summary: ship_release.AppPointerSummary,
+    staged: str,
+    parent_st: std.sys.Stat,
+    report: (Event) -> bool
+) -> ResultState needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    std.sys.Fs.make_dir_all(u.cache) catch { _ => { fail .Io } }
+    let files = reconstruct(u, running.installed_build, summary, report)?
+    let tree = files.tree_sha256() catch { e => { fail .Package(e) } }
+    if tree != summary.tree_sha256 { fail .InvalidManifest }
+    if !report(Event { stage: .Verify }) || !report(Event { stage: .Activate }) { fail .Cancelled }
+    let prior = verified_local_app(u)?
+    if prior != running { fail .InvalidLocalApp }
+    let (_, staged_now, parent_after) = checked_staged_parent(u.installed)?
+    if staged_now != staged || parent_after != parent_st || stage_is_occupied(staged)? { fail .StageOccupied }
+    files.write(staged) catch { e => { fail .Package(e) } }
+    if u.development {
+        ship_release.check_staged_dev(staged, running, summary.build) catch { e => { fail .Package(e) } }
+    } else {
+        ship_release.check_staged(staged, running, summary.build) catch { e => { fail .Package(e) } }
+    }
+    ship_release.exchange_apps(u.installed, staged) catch { e => { fail .Package(e) } }
+    let _ = report(Event { stage: .Probe })
+    if u.health.passes() {
+        return .Installed { previous_build: running.installed_build, build: summary.build }
+    }
+    let _ = report(Event { stage: .Rollback })
+    let backup = ship_release.signed_as(staged) catch { _ => { fail .RollbackFailed } }
+    if backup != running { fail .RollbackFailed }
+    ship_release.exchange_apps(u.installed, staged) catch { _ => { fail .RollbackFailed } }
+    .RolledBack { failed_build: summary.build, restored_build: running.installed_build }
+}
+
+fn retire_stage(u: Updater, expected_build: u64, is_failed: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    validate(u)?
+    if expected_build == 0u64 { fail .InvalidPolicy }
+    let running = verified_local_app(u)?
+    if is_failed {
+        if expected_build <= running.installed_build { fail .StageOccupied }
+    } else {
+        if expected_build >= running.installed_build { fail .StageOccupied }
+    }
+    let (_, staged, parent_st) = checked_staged_parent(u.installed)?
+    let st = std.sys.Fs.lstat(staged) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return false }
+        _ => { fail .Io }
+    }
+    if st.kind != .Dir { fail .StageOccupied }
+    if u.development {
+        ship_release.check_staged_dev(staged, running, expected_build) catch { _ => { fail .StageOccupied } }
+    } else {
+        let floor = if is_failed { running.installed_build } else { 0u64 }
+        ship_release.check_staged_upgrade(staged, running, floor, expected_build) catch { _ => { fail .StageOccupied } }
+    }
+    let (_, staged_after, parent_after) = checked_staged_parent(u.installed)?
+    if staged_after != staged || parent_after != parent_st { fail .StageOccupied }
+    let st_after = std.sys.Fs.lstat(staged) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return false }
+        _ => { fail .Io }
+    }
+    if st_after != st || st_after.kind != .Dir { fail .StageOccupied }
+    std.sys.Fs.remove_tree(staged) catch { _ => { fail .Io } }
+    true
+}
+
+/// Removes a verified backup of `previous_build` left at `ship_release.staged_path(u.installed)` after a successful update.
+/// Returns `false` if no stage exists; fails with `.StageOccupied` without deleting if the stage is unknown or does not match.
+pub fn Updater.retire_backup(u: Updater, previous_build: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    retire_stage(u, previous_build, false)?
+}
+
+/// Removes a verified failed candidate of `failed_build` left at `ship_release.staged_path(u.installed)` after a rollback.
+/// Returns `false` if no stage exists; fails with `.StageOccupied` without deleting if the stage is unknown or does not match.
+pub fn Updater.retire_failed(u: Updater, failed_build: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    retire_stage(u, failed_build, true)?
+}
+
+pub fn Updater.run(u: Updater, report: (Event) -> bool) -> ResultState
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if !report(Event { stage: .Check }) { fail .Cancelled }
+    let .Some(offer) = u.check()? else { return .Current }
+    u.install(offer, report)?
+}

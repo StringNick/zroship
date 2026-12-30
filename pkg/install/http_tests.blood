@@ -1,0 +1,109 @@
+namespace ship_install
+
+test "Range transport: retry 503, recover progress, check Content-Range, handle 200 and reject corrupt payloads" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ship-http")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/http-test.py", r#"from http.server import BaseHTTPRequestHandler,HTTPServer
+payload=b'A'*1048576+b'B'
+class Service(BaseHTTPRequestHandler):
+    seen=False
+    def do_GET(self):
+        if self.path in ('/missing','/redirect','/busy','/busy-meta'):
+            with open(self.path[1:],'ab') as f: f.write(b'x')
+            if self.path=='/redirect':
+                self.send_response(302); self.send_header('Location','/meta'); self.end_headers(); return
+            self.send_error(404 if self.path=='/missing' else 429); return
+        if self.path=='/meta':
+            self.send_response(200); self.end_headers(); self.wfile.write(b'hello'); return
+        a,b=map(int,self.headers['Range'][6:].split('-'))
+        if self.path=='/retry' and not Service.seen:
+            Service.seen=True; self.send_error(503); return
+        if self.path=='/retry' and a==0:
+            open('first','ab').write(b'A')
+        if self.path=='/ignore':
+            self.send_response(200); self.end_headers(); self.wfile.write(payload); return
+        self.send_response(206)
+        self.send_header('Content-Range','bytes %d-%d/%d'%(a+(self.path=='/bad'),b,len(payload)))
+        self.end_headers(); self.wfile.write(payload[a:b+1])
+s=HTTPServer(('127.0.0.1',0),Service)
+print(s.server_port,flush=True)
+s.serve_forever()
+"#)?
+        let server = std.sys.spawn_io(std.sys.Command {
+            program: "/usr/bin/python3", args: ["-I", "$dir/http-test.py"], cwd: dir.clone(), env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 0u64, raw_win_args: .None,
+        }, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false, detached: false })?
+        defer std.sys.IoChild.abort(move server)
+        let ready = std.bytes.Bytes.new()
+        while ready.len() < 6u64 {
+            assert server.read_stdout_within(mut ready, 10000000000u64)? > 0u64
+            if ready.byte(ready.len() - 1u64) == 10u8 { break }
+        }
+        let port = ready.to_str()?.trim()
+        let origin = "http://127.0.0.1:$port"
+        assert fetch_metadata("$origin/meta", 1u32)? == "hello"
+        assert (try fetch_metadata("$origin/missing", 3u32)) is .Err(.BadStatus)
+        assert (try fetch_metadata("$origin/redirect", 3u32)) is .Err(.RedirectDenied)
+        assert (try fetch_metadata("$origin/busy-meta", 2u32)) is .Err(.BadStatus)
+        assert std.sys.Fs.read_text("$dir/busy-meta")? == "xx"
+        assert std.sys.Fs.read_text("$dir/missing")? == "x"
+        assert std.sys.Fs.read_text("$dir/redirect")? == "x"
+        let bytes = std.Vec.zeroed_u8(1048577u64)
+        for i in 0u64..1048576u64 { bytes[i] = 65u8 }
+        bytes[1048576] = 66u8
+        let d = Download { url: "$origin/retry", path: "$dir/out", size: bytes.len(), sha256: std.crypto.sha256(bytes) }
+        assert (try download(d, |n,_| n == 0u64)) is .Err(.Cancelled)
+        assert !std.sys.Fs.exists(d.path)?
+        download(d, |_,_| true)?
+        assert std.sys.Fs.read_text("$dir/first")? == "A"
+        assert std.sys.Fs.read(d.path)? == bytes
+        let part = "${d.path}.part"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(d.path), std.path.OsPath.from_str(part))?
+        d.url = "$origin/missing"
+        let wrong = d.clone()
+        wrong.sha256 = std.crypto.sha256([])
+        assert (try download(wrong, |_,_| true)) is .Err(.ForeignFile)
+        assert std.sys.Fs.lstat(part)?.nlink == 2u64
+        download(d, |_,_| true)?
+        assert !std.sys.Fs.exists(part)?
+        assert std.sys.Fs.lstat(d.path)?.nlink == 1u64
+        assert ship_patch.bytes_eq_32(file_digest(d.path)?, d.sha256)
+        d.path = "$dir/denied"
+        assert (try download(d, |_,_| true)) is .Err(.BadStatus)
+        d.url = "$origin/redirect"
+        assert (try download(d, |_,_| true)) is .Err(.RedirectDenied)
+        assert std.sys.Fs.read_text("$dir/missing")? == "xx"
+        assert std.sys.Fs.read_text("$dir/redirect")? == "xx"
+        d.url = "$origin/busy"
+        assert (try download(d, |_,_| true)) is .Err(.BadStatus)
+        assert std.sys.Fs.read_text("$dir/busy")? == "xxx"
+        assert !std.sys.Fs.exists(d.path)?
+        d.path = "$dir/stale"
+        std.sys.write_text("${d.path}.part", "oversized")?
+        d.url = "$origin/meta"
+        d.size = 5u64
+        d.sha256 = std.crypto.sha256(std.bytes.of_str("hello"))
+        download(d, |_,_| true)?
+        assert std.sys.Fs.read_text(d.path)? == "hello"
+        d.size = bytes.len()
+        d.sha256 = std.crypto.sha256(bytes)
+        d.path = "$dir/wrong"
+        d.url = "$origin/bad"
+        assert (try download(d, |_,_| true)) is .Err(.BadRange)
+        assert !std.sys.Fs.exists(d.path)?
+        d.url = "$origin/ignore"
+        std.sys.write_text("${d.path}.part", "invalid prefix")?
+        download(d, |_,_| true)?
+        assert std.sys.Fs.read(d.path)? == bytes
+        d.sha256 = std.crypto.sha256([])
+        assert (try download(d, |_,_| true)) is .Err(.ForeignFile)
+        d.path = "$dir/corrupt"
+        assert (try download(d, |_,_| true)) is .Err(.DigestMismatch)
+        assert !std.sys.Fs.exists(d.path)?
+        assert (try parse_url("http://example.org/art")) is .Err(.InsecureUrl)
+        assert (try parse_url("http://localhost@remote/abc")).is_err()
+        assert (try parse_url("file:///tmp/asset")).is_err()
+    }
+}

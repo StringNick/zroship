@@ -35,6 +35,13 @@ if sys.platform == 'darwin':
         light.write_bytes(png(b'\xef\xdd\x99'))
         dark.write_bytes(png(b'\x33\x22\x66'))
         cfg.write_text(json.dumps(dict(app=str(app), identifier='org.example.sample',
+                                       version='1.0', title='Art', dark_background=str(dark))))
+        invalid = root / 'dark-only.pkg'
+        rejected = subprocess.run([sys.argv[1], 'pack', 'macos', '-o', invalid, cfg],
+                                  timeout=30, capture_output=True)
+        assert rejected.returncode == 1 and b'dark_background requires background' in rejected.stderr
+        assert not invalid.exists()
+        cfg.write_text(json.dumps(dict(app=str(app), identifier='org.example.sample',
                                        version='1.0', title='Art & Sound', background=str(light),
                                        dark_background=str(dark))))
         cmd = [sys.argv[1], 'pack', 'macos', cfg, '-o']

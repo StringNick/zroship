@@ -198,11 +198,13 @@ fn validate_config(config: MacInstaller, output: str) -> (str, str) needs { std.
 fn create_private_temp_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PackError } {
     let base = match std.sys.Env.var_non_empty("TMPDIR") {
         .Some(v) => trim_trailing_slashes(v)
-        .None => "/tmp"
+        .None => if std.os.windows() { std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? "" } else { "/tmp" }
     }
+    if base.is_empty() { fail pack_err(.Config, "missing temporary directory") }
+    let resolved = std.sys.Fs.resolve(base) catch { e => { fail io_err("resolve temporary directory", e) } }
     let pid = std.sys.Process.pid()
     for attempt in 0u64..1024u64 {
-        let dir = "$base/$TEMP_PREFIX-$pid-$attempt"
+        let dir = "$resolved/$TEMP_PREFIX-$pid-$attempt"
         let created = try {
             std.sys.Fs.create_dir_mode(dir, 0o700u32)?
             true

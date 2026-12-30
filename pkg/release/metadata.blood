@@ -1,0 +1,52 @@
+namespace ship_release
+
+/// Keep the secret outside the app and output tree. Only its path is passed to minisign.
+fn sign_metadata(payload: str, secret: str, public_path: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PackError } {
+    if payload.len() > MAX_MANIFEST_PAYLOAD_BYTES { fail pack_err(.Signing, "channel metadata exceeds signed envelope limit") }
+    let pub_text = std.sys.Fs.read_regular_bounded_nofollow(public_path, 4096u64) catch { e => { fail io_err("read metadata public key", e) } }
+    let key_text = pub_text.to_str() catch { _ => { fail pack_err(.Signing, "invalid metadata public key file") } }
+    let lines = key_text.trim().split("\n")
+    let key = trusted_key_from_base64(lines[lines.len() - 1u64].trim()) catch { _ => { fail pack_err(.Signing, "invalid metadata public key") } }
+    let tmp = create_private_temp_dir("zroship-sign")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let path = "$tmp/manifest"
+    let raw = std.bytes.of_str(payload)
+    write_file_mode(path, raw.view_of(), 0o600u32)?
+    let result = run_cmd("minisign", ["-S", "-W", "-s", secret.clone(), "-m", path.clone(), "-x", "$path.minisig", "-t", "zrowui-manifest-v1"], "")?
+    if result.exit_code != 0i32 { fail pack_err(.Signing, "metadata signing failed: check minisign and the non-interactive signing key") }
+    let sig: Option<str> = try std.sys.Fs.read_text("$path.minisig")
+    let .Some(signature) = sig else { fail pack_err(.Signing, "missing metadata signature") }
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("format", "zrowui-signed/1")
+    w.field_str("payload", std.enc.base64_str(raw.view_of(), .Standard))
+    w.field_str("minisig", signature)
+    w.end_object()
+    let envelope = w.finish()
+    let verified = verify_envelope(envelope, .Manifest, key) catch { e => { fail pack_err(.Signing, "metadata self-verification failed: $e") } }
+    if verified != raw { fail pack_err(.Signing, "signed payload differs from channel") }
+    envelope
+}
+
+fn metadata_path(path: str) -> str needs { std.sys.Fs } fails { PackError } {
+    let absolute = std.sys.Fs.resolve(if path.is_empty() { "." } else { path }) catch { e => { fail io_err("resolve signing boundary", e) } }
+    std.text.ascii_lower_str(absolute)
+}
+
+/// Do not let recursive resource copying or a release output consume signing material.
+fn check_key_location(cfg: PackConfig, out: str, secret: str) needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.lstat(secret) catch { e => { fail io_err("metadata signing key", e) } }
+    if st.kind != .File || st.nlink != 1u64 { fail pack_err(.Signing, "expected a private, regular signing key without aliases") }
+    let key = metadata_path(secret)?
+    let roots: Vec<str> = [cfg.base_dir.clone(), out.clone(), resolve_config_path(cfg.base_dir, ".zroship")]
+    let sources: Vec<str> = [cfg.main_binary.clone(), cfg.icon.clone(), cfg.icons.source.clone(), cfg.icons.macos_icon_bundle.clone(), cfg.icons.macos_assets_car.clone(), cfg.icons.macos_icns.clone(), cfg.dmg.background.clone(), cfg.entitlements.clone()]
+    for r in cfg.resources { sources.push(r.src.clone()) }
+    for h in cfg.helpers { sources.push(h.src.clone()) }
+    for c in cfg.components { sources.push(c.src.clone()) }
+    for src in sources { if !src.is_empty() { roots.push(resolve_config_path(cfg.base_dir, src)) } }
+    for r in roots {
+        let root = metadata_path(r)?
+        if root == "/" || key == root || key.starts_with("$root/") { fail pack_err(.Signing, "keep the signing key outside the project, packaged inputs and release directories") }
+    }
+}

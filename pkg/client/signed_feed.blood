@@ -1,0 +1,43 @@
+namespace ship_client
+
+/// The host supplies every field from its own protected configuration, never from the feed.
+pub struct FeedPolicy {
+    pub public_key: str
+    pub app_id: str
+    pub channel: str
+    pub target: str
+    pub max_age_seconds: i64 = 604800i64
+    pub last_issued: i64 = 0i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeedError { Signature, Identity, Clock, Replay, Malformed }
+
+pub struct VerifiedFeed {
+    pub json: str
+    pub issued: i64
+}
+
+/// Verify the exact schema-3 bytes signed by zroship release, then bind identity and freshness.
+pub fn verify_feed(envelope: str, policy: FeedPolicy, now: i64) -> VerifiedFeed fails { FeedError } {
+    if envelope.len() > MAX_ENVELOPE_BYTES || policy.public_key.len() != 56u64 { fail .Signature }
+    let key = trusted_key_from_base64(policy.public_key) catch { _ => { fail .Signature } }
+    let data = verify_envelope(envelope, .Manifest, key) catch { _ => { fail .Signature } }
+    if policy.app_id.is_empty() || policy.channel.is_empty() || policy.target.is_empty() { fail .Identity }
+    if now <= 0i64 || policy.max_age_seconds <= 0i64 || policy.last_issued < 0i64 { fail .Clock }
+    let root = std.json.Cursor.new(data.view_of())
+    let date = try {
+        if root.u64_or("schema", 0u64)? != 3u64 || root.str_or("type", "")? != "channel" ||
+            root.str_or("appId", "")? != policy.app_id || root.str_or("channel", "")? != policy.channel ||
+            root.str_or("target", "")? != policy.target { fail .Identity }
+        root.str_or("issuedAt", "")?
+    } catch {
+        std.json.Bad { .. } => { fail .Malformed }
+        e => { fail e }
+    }
+    let issued = parse_utc_time(date) catch { _ => { fail .Malformed } }
+    if issued <= 0i64 || issued - now > 300i64 || now - issued > policy.max_age_seconds { fail .Clock }
+    if issued < policy.last_issued { fail .Replay }
+    let json = std.text.from_utf8_slice(data.view_of()) catch { _ => { fail .Malformed } }
+    VerifiedFeed { json: json, issued: issued }
+}

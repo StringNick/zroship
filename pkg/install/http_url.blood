@@ -1,0 +1,199 @@
+namespace ship_install
+
+pub const MAX_URL_LEN: u64 = 4096u64
+pub const MAX_DOWNLOAD_SIZE: u64 = 17179869184u64
+
+@derive(Copy, Eq, Show)
+pub enum DownloadError {
+    InvalidUrl
+    InsecureUrl
+    InvalidPath
+    InvalidSize
+    ForeignFile
+    UnsafeFile
+    RedirectDenied
+    BadStatus
+    BadRange
+    TooLarge
+    Timeout
+    Transport
+    DigestMismatch
+    Cancelled
+    Io
+    CleanupPending
+}
+
+pub struct ParsedUrl {
+    pub normalized: str
+    pub scheme: str
+    pub origin: str
+    pub path: str
+    pub is_https: bool
+    pub is_loopback: bool
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn ascii_slice(s: str, lo: u64, hi: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn is_safe_ascii_url_bytes(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_URL_LEN { return false }
+    if s.byte(0u64) == 45u8 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 || b == 35u8 { return false }
+    }
+    true
+}
+
+pub fn parse_strict_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - 48u8).to_u64()
+        if val > 1844674407370955161u64 || (val == 1844674407370955161u64 && d > 5u64) {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+fn valid_port(port_str: str) -> bool {
+    if port_str.is_empty() { return false }
+    if port_str.len() > 1u64 && port_str.byte(0u64) == 48u8 { return false }
+    if parse_strict_u64(port_str) is .Some(p) {
+        return p >= 1u64 && p <= 65535u64
+    }
+    false
+}
+
+fn valid_ipv6_literal(host: str) -> bool {
+    let n = host.len()
+    if n < 4u64 || host.byte(0u64) != 91u8 || host.byte(n - 1u64) != 93u8 { return false }
+    let i = 1u64
+    while i < n - 1u64 {
+        let b = host.byte(i)
+        if !(is_ascii_hex(b) || b == 58u8 || b == 46u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn valid_reg_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.byte(0u64) == 46u8 || host.byte(0u64) == 45u8 { return false }
+    if host.byte(host.len() - 1u64) == 45u8 { return false }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if !(is_ascii_alnum(b) || b == 46u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+fn is_loopback_host(host_lower: str) -> bool {
+    host_lower == "127.0.0.1" || host_lower == "localhost" || host_lower == "[::1]"
+}
+
+pub fn parse_url(raw: str) -> ParsedUrl fails { DownloadError } {
+    if !is_safe_ascii_url_bytes(raw) { fail .InvalidUrl }
+    let scheme_end = std.text.find(raw, "://") catch { _ => { fail .InvalidUrl } }
+    if scheme_end == 0u64 { fail .InvalidUrl }
+    let scheme = std.text.ascii_lower_str(ascii_slice(raw, 0u64, scheme_end))
+    let is_https = scheme == "https"
+    let is_http = scheme == "http"
+    if !is_https && !is_http { fail .InsecureUrl }
+
+    let rest_start = scheme_end + 3u64
+    let auth_end = raw.len()
+    let i = rest_start
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 47u8 || b == 63u8 {
+            auth_end = i
+            break
+        }
+        i += 1u64
+    }
+    if auth_end <= rest_start { fail .InvalidUrl }
+    let authority = ascii_slice(raw, rest_start, auth_end)
+    for j in 0u64..authority.len() {
+        let b = authority.byte(j)
+        if b == 64u8 || b == 37u8 { fail .InvalidUrl }
+    }
+
+    let host = ""
+    let port_suffix = ""
+    if authority.byte(0u64) == 91u8 {
+        let close = std.text.find(authority, "]") catch { _ => { fail .InvalidUrl } }
+        host = ascii_slice(authority, 0u64, close + 1u64)
+        if !valid_ipv6_literal(host) { fail .InvalidUrl }
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != 58u8 { fail .InvalidUrl }
+            let port_str = ascii_slice(authority, close + 2u64, authority.len())
+            if !valid_port(port_str) { fail .InvalidUrl }
+            port_suffix = ":$port_str"
+        }
+    } else {
+        let colon = (try std.text.find(authority, ":")).ok() ?? authority.len()
+        host = ascii_slice(authority, 0u64, colon)
+        if !valid_reg_host(host) { fail .InvalidUrl }
+        if colon < authority.len() {
+            let port_str = ascii_slice(authority, colon + 1u64, authority.len())
+            if !valid_port(port_str) { fail .InvalidUrl }
+            port_suffix = ":$port_str"
+        }
+    }
+
+    let host_lower = std.text.ascii_lower_str(host)
+    let is_loopback = is_loopback_host(host_lower)
+    if is_http && !is_loopback { fail .InsecureUrl }
+
+    let tail = if auth_end >= raw.len() {
+        "/"
+    } else if raw.byte(auth_end) == 63u8 {
+        let q = ascii_slice(raw, auth_end, raw.len())
+        "/$q"
+    } else {
+        ascii_slice(raw, auth_end, raw.len())
+    }
+    let path = tail.clone()
+    let qpos = (try std.text.find(tail, "?")).ok() ?? tail.len()
+    if qpos < tail.len() {
+        path = ascii_slice(tail, 0u64, qpos)
+    }
+    let origin = "$scheme://$host_lower$port_suffix"
+    let normalized = "$origin$tail"
+    ParsedUrl {
+        normalized: normalized,
+        scheme: scheme,
+        origin: origin,
+        path: path,
+        is_https: is_https,
+        is_loopback: is_loopback,
+    }
+}

@@ -1,0 +1,76 @@
+namespace ship_install
+
+/// Only the embedding application can specify the probe. Never take a command from a feed.
+pub struct HealthCheck {
+    pub program: str
+    pub args: Vec<str> = []
+    pub timeout_ms: u64 = 15000u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Installed, RolledBack }
+
+pub fn HealthCheck.valid(h: HealthCheck) -> bool {
+    if h.timeout_ms == 0u64 || h.timeout_ms > 300000u64 { return false }
+    if !std.os.windows() { return h.program.starts_with("/") }
+    if h.program.len() < 3u64 { return false }
+    let drive = h.program.byte(0u64)
+    let sep = h.program.byte(2u64)
+    ((drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)) &&
+        h.program.byte(1u64) == 58u8 && (sep == 47u8 || sep == 92u8)
+}
+
+pub fn HealthCheck.passes(h: HealthCheck) -> bool needs { std.sys.Process } {
+    if !h.valid() { return false }
+    let cmd = std.sys.command(h.program)
+    for arg in h.args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = h.timeout_ms * 1000000u64
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    output.is_some()
+}
+
+/// Also usable after a process restart, with the original persisted activation intent.
+pub fn activate_checked(a: Activation, health: HealthCheck) -> Outcome
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ship_patch.StreamError } {
+    if !health.valid() { fail .InvalidStage }
+    if ship_patch.bytes_eq_32(a.previous, a.next) {
+        if !ship_patch.bytes_eq_32(file_digest(a.active)?, a.next) { fail .WrongTarget }
+        return .Installed
+    }
+    activate(a, .Next)?
+    let passed = health.passes()
+    // A probe may damage the candidate. Only a verified backup may become active.
+    let current = file_digest(a.active)?
+    if !ship_patch.bytes_eq_32(file_digest(a.staged)?, a.previous) { fail .WrongTarget }
+    if passed && ship_patch.bytes_eq_32(current, a.next) { return .Installed }
+    std.sys.Fs.exchange(a.active, a.staged)?
+    .RolledBack
+}
+
+test "health failure restores the previous version and a successful probe keeps the new file" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("health")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = Activation { active: "${dir.path()}/active", staged: "${dir.path()}/candidate",
+            previous: std.crypto.sha256(std.bytes.of_str("v1")), next: std.crypto.sha256(std.bytes.of_str("v2")) }
+        std.sys.write_text(a.active, "v1")?
+        std.sys.write_text(a.staged, "v2")?
+        assert activate_checked(a, HealthCheck { program: "/usr/bin/false" })? == .RolledBack
+        assert layout(a)? == .Previous
+        assert activate_checked(a, HealthCheck { program: "/bin/sleep", args: ["5"], timeout_ms: 50u64 })? == .RolledBack
+        assert layout(a)? == .Previous
+        assert activate_checked(a, HealthCheck { program: "/usr/bin/true" })? == .Installed
+        assert layout(a)? == .Next
+        for status in ["0", "1"] {
+            let probe = HealthCheck { program: "/bin/sh", args: ["-c", "printf corrupt >> \"$1\"; exit $status", "probe", a.active.clone()] }
+            assert activate_checked(a, probe)? == .RolledBack
+            assert std.sys.Fs.read_text(a.active)? == "v1"
+            assert std.sys.Fs.read_text(a.staged)? == "v2corrupt"
+            std.sys.write_text(a.staged, "v2")?
+        }
+        a.next = a.previous
+        assert activate_checked(a, HealthCheck { program: "/usr/bin/false" })? == .Installed
+        assert std.sys.Fs.read_text(a.active)? == "v1"
+    }
+}

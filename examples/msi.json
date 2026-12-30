@@ -1,0 +1,5 @@
+{
+  "binary": "build/Demo.exe", "identifier": "org.example.demo", "title": "Demo",
+  "version": "1.0.0", "manufacturer": "Example", "upgrade_code": "096FCDFA-E879-4975-85ED-89A95ECC01CD",
+  "icon": "art/icon.ico"
+}

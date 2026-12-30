@@ -129,10 +129,30 @@ fn check_stage(stage: std.os.Fd, base: std.os.Fd, patch: std.os.Fd, path: std.pa
         id == std.sys.Fs.stat_fd(patch)?.file_id() || id != std.sys.Fs.stat_os(path)?.file_id() { fail .InvalidStage }
 }
 
+// A stopped publisher can leave the verified output and its private stage linked.
+// Only retire the stage after rechecking both names under the caller's directory lock.
+fn recover_links(output: str, stage: str, size: u64, expected: [u8; 32], report: (Progress) -> bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
+    let before = std.sys.Fs.lstat(output)?
+    if before.kind != .File || before.nlink != 2u64 || before.len != size || before.file_id().is_none() ||
+        std.sys.Fs.lstat(stage)? != before { fail .InvalidStage }
+    let fd = std.sys.Fs.open(output, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if std.sys.Fs.stat_fd(fd)? != before { fail .InvalidStage }
+    let hash = hash_range(fd, size, ship_patch.DEFAULT_BLOCK, .Verifying, report)?
+    if !ship_patch.bytes_eq_32(hash, expected) { fail .WrongTarget }
+    notify(report, .Publishing, size, size)?
+    if std.sys.Fs.stat_fd(fd)? != before || std.sys.Fs.lstat(output)? != before ||
+        std.sys.Fs.lstat(stage)? != before { fail .InvalidStage }
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(stage)) catch { _ => { fail .PublishedCleanupPending } }
+}
+
 /// Runs synchronously on the caller's thread. False cancels before publication.
 pub fn apply_with(update: Update, report: (Progress) -> bool)
     needs { std.sys.Fs } fails { std.sys.IoError, ship_patch.StreamError } {
-    if std.sys.Fs.exists(update.output)? || update.resume == update.output { fail .InvalidStage }
+    let published = std.sys.Fs.exists(update.output)?
+    if (published && update.resume.is_empty()) || update.resume == update.output { fail .InvalidStage }
     if !update.resume.is_empty() {
         let out = std.sys.Fs.resolve(update.output)?
         let stage = std.sys.Fs.resolve(update.resume)?
@@ -149,6 +169,11 @@ pub fn apply_with(update: Update, report: (Progress) -> bool)
     if regular_size(base)? != h.base_size { fail .WrongBase }
     let hash = hash_range(base, h.base_size, h.block, .CheckingBase, report)?
     if !ship_patch.bytes_eq_32(hash, h.base_hash) { fail .WrongBase }
+    if published {
+        let id = std.sys.Fs.lstat(update.output)?.file_id()
+        if id == std.sys.Fs.stat_fd(base)?.file_id() || id == std.sys.Fs.stat_fd(patch)?.file_id() { fail .InvalidStage }
+        return recover_links(update.output, update.resume, h.size, h.target_hash, report)?
+    }
     let patch_size = regular_size(patch)?
     if patch_size < ship_patch.STREAM_TRAILER { fail .InvalidHeader }
     let resumable = !update.resume.is_empty()

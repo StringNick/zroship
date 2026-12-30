@@ -1,0 +1,15 @@
+{
+  "app": "org.example.demo",
+  "name": "Demo",
+  "executable": "Demo",
+  "main_binary": "Demo.app/Contents/MacOS/Demo",
+  "version": "1.0.0",
+  "dmg": {
+    "volume_name": "Demo",
+    "window_width": 600,
+    "window_height": 380,
+    "icon_size": 120,
+    "app_pos": [165, 190],
+    "apps_pos": [435, 190]
+  }
+}
