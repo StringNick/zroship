@@ -1,0 +1,73 @@
+namespace ship_patch
+
+pub const MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_DELTA_BYTES: u64 = 80u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum PatchError {
+    TooLarge
+    InvalidDelta
+    WrongBase
+    Replay(DeltaReplayError)
+}
+
+@derive(Copy)
+pub struct FileInfo {
+    pub size: u64
+    pub op: DeltaOp
+}
+
+pub fn file_entry(bytes: [u8]) -> TreeEntry {
+    TreeEntry { path: "file", body: .File(TreeFile { exec: false, size: bytes.len(), sha256: std.crypto.sha256(bytes) }) }
+}
+
+fn file_edge(delta: [u8]) -> DeltaEdge fails { PatchError } {
+    if delta.len() > MAX_DELTA_BYTES { fail .TooLarge }
+    if delta.len() < DELTA_HEADER_BYTES || read_u32_le(delta, 96u64) != 1u32 { fail .InvalidDelta }
+    DeltaEdge { from_build: 1u64, to_build: 2u64, from_tree: copy_into_32(delta, 32u64), to_tree: copy_into_32(delta, 64u64) }
+}
+
+/// Checks the single-file D7 layout. Only apply verifies the reconstructed bytes.
+pub fn inspect(delta: [u8]) -> FileInfo fails { PatchError } {
+    let edge = file_edge(delta)?
+    let parsed = delta_parse(delta, edge) catch { _ => { fail .InvalidDelta } }
+    let e = parsed.entries[0]
+    if e.size > MAX_FILE_BYTES || e.from_size > MAX_FILE_BYTES { fail .TooLarge }
+    if e.path != "file" || e.exec || e.op == .Dir || e.op == .Symlink { fail .InvalidDelta }
+    if e.op != .Full && e.from != "file" { fail .InvalidDelta }
+    if e.payload_off != 0u64 || e.payload_len != delta.len() - parsed.payload_base { fail .InvalidDelta }
+    FileInfo { size: e.size, op: e.op }
+}
+
+struct FileBuffer { bytes: Vec<u8> }
+
+impl DeltaBaseProvider for FileBuffer {
+    fn read(mut b: FileBuffer, path: str, mut dst: [u8]) -> DeltaBaseResult fails { DeltaReplayError } {
+        if path != "file" || b.bytes.len() > dst.len() { fail .BaseReadFailed }
+        for i in 0u64..b.bytes.len() { dst[i] = b.bytes[i] }
+        DeltaBaseResult { bytes_read: b.bytes.len(), eof: true }
+    }
+}
+
+impl TarSink for FileBuffer {
+    fn begin(mut _b: FileBuffer, _e: TarEntryStart) fails { TarError } {}
+    fn data(mut b: FileBuffer, bytes: [u8]) fails { TarError } { append_bytes(mut b.bytes, bytes) }
+    fn end(mut _b: FileBuffer) fails { TarError } {}
+}
+
+pub fn apply(base: [u8], delta: [u8]) -> Vec<u8> fails { PatchError } {
+    if base.len() > MAX_FILE_BYTES { fail .TooLarge }
+    let info = inspect(delta)?
+    let edge = file_edge(delta)?
+    let entries: Vec<TreeEntry> = [file_entry(base)]
+    let digest = tree_digest(entries.view_of()) catch { _ => { fail .InvalidDelta } }
+    if !bytes_eq_32(digest, edge.from_tree) { fail .WrongBase }
+    let replay = delta_replay_new(DeltaReplayConfig {
+        edge: edge, artifact_size: delta.len(), artifact_sha256: std.crypto.sha256(delta),
+        unpacked_size: info.size, max_memory_bytes: 536870912u64, max_work_bytes: 2147483648u64
+    }) catch { e => { fail .Replay(e) } }
+    let source = FileBuffer { bytes: if info.op == .Full { [] } else { copy_bytes_vec(base) } }
+    let output = FileBuffer { bytes: Vec.with_capacity(info.size) }
+    delta_replay_run(mut replay, delta, mut source, mut output) catch { e => { fail .Replay(e) } }
+    move output.bytes
+}

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target
+blood check
+blood lint
+blood test --engine native
+blood build app/ship --dev -o target/ship
+blood build pkg/abi --dev --emit staticlib --emit-header target/ship_raw.h -o target/libship.a
+cmp include/ship_raw.h target/ship_raw.h
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi.c target/libship.a -o target/abi-test
+python3 tests/cli.py target/ship target/abi-test

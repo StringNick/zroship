@@ -1,0 +1,37 @@
+namespace ship_encode
+
+priv const ZSTD_STD_ENCODE_MAX_WINDOW_LOG: u8 = 23u8
+priv const ZSTD_STD_ENCODE_MAX_PREFIX: u64 = 8u64 * 1024u64 * 1024u64
+
+/// One-shot deterministic single-frame encoder (with optional raw prefix for `--patch-from`).
+/// Produces a checksummed frame with pledged `source_size`. Uses pure-Blood `zstd_long_encode_frame`
+/// whenever `window_log > 23` or `prefix.len() > 8 MiB` (supporting up to `window_log = 27`).
+pub fn zstd_encode_frame(input: [u8], prefix: [u8], window_log: u8, strict_window: bool) -> Vec<u8> fails { ship_patch.ZstdError } {
+    if (input.len() >= ship_patch.ZSTD_CONTENT_SIZE_ERROR) { fail .InvalidConfig }
+    if (window_log < ship_patch.ZSTD_MIN_WINDOW_LOG || window_log > ship_patch.ZSTD_MAX_WINDOW_LOG) {
+        fail .InvalidWindowLog
+    }
+    if (strict_window && window_log > ship_patch.ZSTD_MAX_ENCODE_WINDOW_LOG) {
+        fail .InvalidWindowLog
+    }
+    let eff = ship_patch.zstd_effective_encode_window_log(window_log)
+    if (eff > ZSTD_STD_ENCODE_MAX_WINDOW_LOG || prefix.len() > ZSTD_STD_ENCODE_MAX_PREFIX) {
+        return zstd_long_encode_frame(input, prefix, eff)?
+    }
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: eff.to_u64()
+        checksum: true
+        content_size: .Some(input.len())
+    }
+    if (prefix.len() > 0u64) {
+        let dict = std.compress.zstd.Dict.raw_content(prefix)
+        return std.compress.zstd.compress_with_dict_options(input, dict, opts)
+    }
+    let enc = std.compress.zstd.Encoder.with_options(opts)
+    let out: Vec<u8> = []
+    enc.push(input, mut out)
+    enc.finish(mut out) catch {
+        _ => { fail .SizeMismatch }
+    }
+    out
+}

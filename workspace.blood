@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.28",
+    members: ["pkg/patch", "pkg/encode", "pkg/abi", "app/ship"]
+}

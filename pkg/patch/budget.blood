@@ -1,0 +1,29 @@
+namespace ship_patch
+
+// Shared work & conservative memory budget accounting for delta_encode and delta_replay.
+// Blood std.compress.zstd does not expose custom-allocator hooks, so memory budgets enforce
+// explicit conservative logical bounds (snapshot + tables + outputs + zstd window & prefix).
+
+@derive(Copy)
+pub struct ResourceBudget {
+    pub work: u64
+    pub max_work: u64
+    pub mem_used: u64
+    pub max_mem: u64
+}
+
+pub fn budget_charge_work(mut b: ResourceBudget, n: u64) -> bool {
+    if (n > b.max_work - b.work) { return false }
+    b.work += n
+    true
+}
+
+pub fn budget_charge_mem(mut b: ResourceBudget, n: u64) -> bool {
+    if (n > b.max_mem - b.mem_used) { return false }
+    b.mem_used += n
+    true
+}
+
+pub fn budget_release_mem(mut b: ResourceBudget, n: u64) {
+    if (n >= b.mem_used) { b.mem_used = 0u64 } else { b.mem_used -= n }
+}

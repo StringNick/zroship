@@ -1,0 +1,130 @@
+namespace ship_patch
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0u64..a.len() {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+pub fn bytes_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+pub fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        if (a[i] < b[i]) { return .Less }
+        if (a[i] > b[i]) { return .Greater }
+    }
+    if (a.len() < b.len()) { .Less } else if (a.len() > b.len()) { .Greater } else { .Equal }
+}
+
+pub fn all_zero(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        if (bytes[i] != 0u8) { return false }
+    }
+    true
+}
+
+pub fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+pub fn copy_into_32(src: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = src[off + i] }
+    out
+}
+
+pub fn write_from_32(mut dst: [u8], off: u64, src: [u8; 32]) {
+    for i in 0u64..32u64 { dst[off + i] = src[i] }
+}
+
+pub fn read_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32() |
+    (src[off + 1u64].to_u32() << 8u32) |
+    (src[off + 2u64].to_u32() << 16u32) |
+    (src[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u64_le(src: [u8], off: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (src[off + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+pub fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xffu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+pub fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+pub fn write_u64_le(mut dst: [u8], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        dst[off + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+pub fn is_valid_utf8(bytes: [u8]) -> bool {
+    let ok = true
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => { ok = false } }
+    ok
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 0x41u8 && b <= 0x5au8
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if (is_ascii_upper(b)) { b + 32u8 } else { b }
+}
+
+pub fn ascii_eql_ignore_case(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0u64..a.len() {
+        if (ascii_lower_byte(a[i]) != ascii_lower_byte(b[i])) { return false }
+    }
+    true
+}
+
+pub fn is_reserved_dos_component(s: [u8]) -> bool {
+    if (ascii_eql_ignore_case(s, std.bytes.of_str("con").view_of()) ||
+        ascii_eql_ignore_case(s, std.bytes.of_str("prn").view_of()) ||
+        ascii_eql_ignore_case(s, std.bytes.of_str("aux").view_of()) ||
+        ascii_eql_ignore_case(s, std.bytes.of_str("nul").view_of())) {
+        return true
+    }
+    if (s.len() == 4u64) {
+        let p = s[0u64..3u64]
+        let last = s[3u64]
+        if ((ascii_eql_ignore_case(p, std.bytes.of_str("com").view_of()) ||
+             ascii_eql_ignore_case(p, std.bytes.of_str("lpt").view_of())) &&
+            last >= 0x31u8 && last <= 0x39u8) {
+            return true
+        }
+    }
+    false
+}

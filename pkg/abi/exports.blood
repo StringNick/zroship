@@ -1,0 +1,21 @@
+namespace ship_abi
+
+@export("ship_patch_size")
+pub fn ship_patch_size(delta: [u8]) -> i64 {
+    let .Ok(info) = (try ship_patch.inspect(delta)) else { return -1i64 }
+    info.size.to_i64()
+}
+
+@export("ship_patch_apply")
+pub fn ship_patch_apply(base: [u8], delta: [u8], mut out: [u8]) -> i64 {
+    let .Ok(info) = (try ship_patch.inspect(delta)) else { return -1i64 }
+    if out.len() < info.size { return -2i64 }
+    let bytes = ship_patch.apply(base, delta) catch {
+        ship_patch.PatchError.WrongBase => { return -3i64 }
+        ship_patch.PatchError.InvalidDelta => { return -1i64 }
+        ship_patch.PatchError.TooLarge => { return -1i64 }
+        ship_patch.PatchError.Replay(_) => { return -1i64 }
+    }
+    for i in 0u64..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i64()
+}

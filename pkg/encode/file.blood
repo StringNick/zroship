@@ -1,0 +1,15 @@
+namespace ship_encode
+
+/// Encodes one file as a raw D7 tree with the canonical path "file".
+pub fn diff(base: [u8], target: [u8]) -> Vec<u8> fails { DeltaEncodeError } {
+    if base.len() > ship_patch.MAX_FILE_BYTES || target.len() > ship_patch.MAX_FILE_BYTES { fail .InvalidConfig }
+    let before: Vec<ship_patch.TreeEntry> = [ship_patch.file_entry(base)]
+    let after: Vec<ship_patch.TreeEntry> = [ship_patch.file_entry(target)]
+    let old: Vec<Vec<u8>> = [ship_patch.copy_bytes_vec(base)]
+    let fresh: Vec<Vec<u8>> = [ship_patch.copy_bytes_vec(target)]
+    let result = delta_encode(before, old, after, fresh, DeltaEncodeConfig {
+        from_build: 1u64, to_build: 2u64, max_memory_bytes: 536870912u64,
+        max_work_bytes: 2147483648u64, max_output_bytes: ship_patch.MAX_DELTA_BYTES, window_log: 20u8
+    })?
+    move result.bytes
+}

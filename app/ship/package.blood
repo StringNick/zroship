@@ -1,0 +1,9 @@
+Package {
+    name: "ship"
+    entry: "ship.main"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ship_patch" },
+        Dep { name: "ship_encode" }
+    ]
+}

@@ -1,0 +1,58 @@
+namespace ship_patch
+
+struct FixturePayload {
+    bytes: Vec<u8>
+}
+
+impl DeltaBaseProvider for FixturePayload {
+    fn read(mut p: FixturePayload, path: str, mut dst: [u8]) -> DeltaBaseResult fails { DeltaReplayError } {
+        if path != "payload" || dst.len() < p.bytes.len() { fail .BaseReadFailed }
+        for i in 0u64..p.bytes.len() { dst[i] = p.bytes[i] }
+        DeltaBaseResult { bytes_read: p.bytes.len(), eof: true }
+    }
+}
+
+impl TarSink for FixturePayload {
+    fn begin(mut _p: FixturePayload, entry: TarEntryStart) fails { TarError } {
+        if entry.path != "payload" { fail .SinkFailed }
+    }
+    fn data(mut p: FixturePayload, bytes: [u8]) fails { TarError } {
+        for i in 0u64..bytes.len() { p.bytes.push(bytes[i]) }
+    }
+    fn end(mut _p: FixturePayload) fails { TarError } {}
+}
+
+test "ZrowUI D6 archive and D7 build 5 to 10 recover the same payload" {
+    provide { std.sys.Host } {
+        let base = FixturePayload { bytes: std.sys.Fs.read("pkg/patch/testdata/base.bin")? }
+        let full = std.sys.Fs.read("pkg/patch/testdata/full.tar.zst")?
+        let delta = std.sys.Fs.read("pkg/patch/testdata/delta.zrwd")?
+        let full_hash = std.crypto.sha256(full.view_of())
+        let delta_hash = std.crypto.sha256(delta.view_of())
+        assert std.enc.hex_32(full_hash) == "f9e5bcbd60cbbfc64ebd1cdfda6a5c4c0b15d334d59fea571cd550e319f797b6"
+        assert std.enc.hex_32(delta_hash) == "6430b0d3724cefe84df92a709599626c743a3b3ed3f8d7cae6469c28e3b8a5d9"
+        let tree = copy_into_32(delta.view_of(), 32u64)
+        assert std.enc.hex_32(tree) == "f5b4f492aefea6088543636204619ac329c632030d8f74409c629897c2a3f229"
+        let verifier = full_verifier_new(FullStreamConfig {
+            compressed_sha256: full_hash, compressed_size: full.len(), tree_sha256: tree,
+            unpacked_size: 4096u64, max_tar_bytes: 8192u64
+        })?
+        let archive = FixturePayload { bytes: [] }
+        let pos = 0u64
+        while pos < full.len() {
+            let next = std.num.min(full.len(), pos + 127u64)
+            full_verifier_feed_with(mut verifier, full.view_of()[pos..next], mut archive)?
+            pos = next
+        }
+        full_verifier_finish_with(mut verifier, mut archive)?
+        assert bytes_eq(archive.bytes.view_of(), base.bytes.view_of())
+        let replay = delta_replay_new(DeltaReplayConfig {
+            edge: DeltaEdge { from_build: 5u64, to_build: 10u64, from_tree: tree, to_tree: tree },
+            artifact_sha256: delta_hash, artifact_size: delta.len(), unpacked_size: 4096u64,
+            max_memory_bytes: 1048576u64, max_work_bytes: 1048576u64
+        })?
+        let patched = FixturePayload { bytes: [] }
+        delta_replay_run(mut replay, delta.view_of(), mut base, mut patched)?
+        assert bytes_eq(patched.bytes.view_of(), archive.bytes.view_of())
+    }
+}

@@ -1,0 +1,32 @@
+# Zrow Ship
+
+Create and apply binary patches with Blood 0.0.28. No ZrowUI checkout, C++ encoder, or network service is required.
+
+## Patch a file
+
+```sh
+mkdir -p target
+blood build app/ship --dev -o target/ship
+target/ship delta create old.bin new.bin -o change.zrwd
+target/ship delta inspect change.zrwd
+target/ship delta apply old.bin change.zrwd -o restored.bin
+cmp new.bin restored.bin
+```
+
+Use a new output path on a filesystem that supports hard links. The CLI publishes the completed file without replacing an existing path. `inspect` reports the target byte count and operation (`keep`, `patch`, or `full`). It checks the structure, not the reconstructed bytes.
+
+The single-file API operates in memory. It accepts up to 64 MiB per file and 80 MiB per patch. These are input limits, not a memory bound. The patch is a D7 tree with one non-executable entry named `file` and build numbers 1 and 2. The decoder checks the base tree even for full replacements. Authenticate patches separately before applying them. Embedded hashes do not identify the publisher.
+
+## Embed the decoder
+
+In Blood, use `ship_encode.diff(base, target)` on the producer and `ship_patch.apply(base, delta)` on the client. Both accept byte slices and return a byte vector or an error. For trees, use `delta_encode` and `delta_replay_run` with a trusted edge and artifact digest. A moved file with identical content reuses the original bytes. The optional `delta_encode_with_hdiff` callback must supply its own HDiff encoder.
+
+For C, include `include/ship.h` and link `target/libship.a`. Use `ship_size` to allocate the output, then `ship_apply`. Both return a nonnegative byte count or a negative error code. See `tests/abi.c` for buffer lifetimes and thread registration.
+
+## Verify
+
+```sh
+sh tests/check.sh
+```
+
+This builds the CLI and static library, checks the generated header, and applies the same patch through the CLI and a C11 consumer. It requires Blood, a C compiler, and Python 3.
