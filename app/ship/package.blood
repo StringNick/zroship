@@ -12,6 +12,7 @@ Package {
     }
     deps: [
         Dep { name: "ship_patch" },
+        Dep { name: "ship_client" },
         Dep { name: "ship_encode" },
         Dep { name: "ship_release", caps: [.Fs, .Env, .Process, .Random, .Stdio, .Clock] },
         Dep { name: "ship_pack", caps: [.Fs, .Env, .Process] },

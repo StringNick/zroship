@@ -1,0 +1,57 @@
+namespace zroship
+
+// --- 5. Release descriptor & channel pointer schema compatibility with ship_client ---
+
+test "release: emitted schema-1 release descriptor and schema-2 channel pointer pass ship_client verifiers" {
+    let full_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let tree_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let dmg_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let rel_json = ship_release.build_release_descriptor_json(
+        "com.example.studio.code",
+        "aarch64-macos",
+        42u64,
+        "0.1.0",
+        "14.0",
+        full_sha,
+        1_000_000u64,
+        tree_sha,
+        2_500_000u64,
+        [],
+        "Zrow-Code-0.1.0-b42.dmg",
+        dmg_sha,
+        900_000u64,
+        .Some("AB12CD34EF"),
+    )
+    let rel_bytes = std.bytes.of_str(rel_json)
+    let rel_ref = ship_client.ReleaseRef {
+        build: 42u64
+        sha256: std.crypto.sha256(rel_bytes.view_of())
+        size: rel_bytes.len().to_u32()
+    }
+    let verified = ship_client.verify_release_descriptor(rel_json, "com.example.studio.code", "aarch64-macos", rel_ref) catch {
+        e => { assert(false); fail ship_release.pack_err(.Validation, "verify_release_descriptor failed: $e") }
+    }
+    assert(verified.build == 42u64)
+    assert(verified.installers.len() == 1u64)
+    assert(verified.installers[0].kind == "dmg")
+    assert(verified.signing is .Some(_))
+
+    let ptr_json = ship_release.build_channel_pointer_json(
+        "com.example.studio.code",
+        "canary",
+        "aarch64-macos",
+        "2026-12-24T12:00:00Z",
+        42u64,
+        std.enc.hex_32(rel_ref.sha256),
+        rel_ref.size.to_u64(),
+        [],
+    )
+    let parsed_ptr = ship_client.pointer_parse(
+        ptr_json,
+        ship_client.PointerExpected { app_id: "com.example.studio.code", channel: "canary", target: "aarch64-macos" },
+    ) catch {
+        e => { assert(false); fail ship_release.pack_err(.Validation, "pointer_parse failed: $e") }
+    }
+    assert(parsed_ptr.release.build == 42u64)
+    assert(parsed_ptr.rollout_bps == 10_000u16)
+}
