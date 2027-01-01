@@ -1,6 +1,6 @@
 namespace zroship
 
-const CLI_VERSION: str = "0.3.0"
+const CLI_VERSION: str = "0.3.1"
 const UPDATE_HELP: str = "zroship --check-update\nzroship --update [VERSION]\nCheck the latest stable GitHub release or install a signed CLI in place.\nPin the minisign public key in ~/.config/zroship/cli.pub before updating.\n"
 
 const USAGE: str = "zroship delta create OLD NEW -o PATCH\nzroship delta apply OLD PATCH -o NEW\nzroship delta inspect PATCH\nzroship stream create OLD NEW -o PATCH [--block BYTES]\nzroship stream apply OLD PATCH -o NEW [--resume STAGE] [--events]\nzroship stream inspect PATCH\nzroship pack macos CONFIG.json -o INSTALLER.pkg\nzroship pack linux CONFIG.json -o INSTALLER.deb\nzroship pack rpm CONFIG.json -o INSTALLER.rpm\nzroship pack appimage CONFIG.json -o APP.AppImage\nzroship pack windows CONFIG.json -o SETUP.exe\nzroship pack msi CONFIG.json -o SETUP.msi\nzroship pack msix CONFIG.json -o APP.msix\nzroship pack|release|assets|dmg|install-local --config PATH [options]\n"

@@ -44,7 +44,7 @@ version=
 if [ "$#" = 0 ]; then
   cd "$(dirname "$0")"
   [ -f app/ship/package.blood ] || die "Run from a checkout or specify --release vX.Y.Z."
-  command -v blood >/dev/null || die "Source builds require Blood 0.0.28: https://github.com/anomalyco/blood"
+  command -v blood >/dev/null || die "Source builds require Blood 0.0.29: https://github.com/anomalyco/blood"
   command -v git >/dev/null || die "Source builds require Git."
   blood pkg fetch
   BLOOD_CPU=generic blood build app/ship --release -o "$tmp/zroship"

@@ -22,10 +22,10 @@
 
 ## Install
 
-**macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+)** · Install the [v0.3.0 CLI](https://github.com/StringNick/zroship/releases/tag/v0.3.0) without Blood, Node.js or `sudo`:
+**macOS 15+ (Apple silicon) and Linux (ARM64 or x86-64, glibc 2.34+)** · Install the [v0.3.1 CLI](https://github.com/StringNick/zroship/releases/tag/v0.3.1) without Blood, Node.js or `sudo`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.0/install.sh | sh -s -- --release v0.3.0
+curl -fsSL https://raw.githubusercontent.com/StringNick/zroship/v0.3.1/install.sh | sh -s -- --release v0.3.1
 export PATH="$HOME/.local/bin:$PATH"
 zroship --version
 ```
@@ -33,7 +33,7 @@ zroship --version
 The [installer](install.sh) picks the archive for the current host, checks SHA-256 and runs the new binary before replacing the old one. It does not edit your shell profile. Add the `export` line to your profile only if needed. Checksums detect corruption, not publisher identity.
 
 - **Offline:** download `install.sh`, the archive for your host and its `.sha256` file from the same trusted release. Keep the two archive files together and run `sh install.sh --archive /path/to/zroship-macos-arm64.tar.gz` with the matching name.
-- **From source:** with Git, Blood 0.0.28 and native build tools installed, run `sh install.sh` in the checkout. Set `ZROSHIP_BIN_DIR="$PWD/tools/bin"` before the command to use a project-local directory.
+- **From source:** with Git, Blood 0.0.29 and native build tools installed, run `sh install.sh` in the checkout. Set `ZROSHIP_BIN_DIR="$PWD/tools/bin"` before the command to use a project-local directory.
 
 No Windows SDK is required for development on macOS or Linux. Install packaging tools only for the formats you produce. The basic patch commands require none of them.
 

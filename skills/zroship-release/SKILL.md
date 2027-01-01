@@ -3,7 +3,7 @@ name: zroship-release
 description: Package desktop apps, check signed updates, prepare TestFlight IPAs, sign Android APKs and AABs, and stage Play internal releases.
 ---
 
-Use `zroship --version` to check for 0.3.0. From a trusted checkout use `sh install.sh --release v0.3.0`, or `sh install.sh` to build from source with Blood 0.0.28. Add `~/.local/bin` to PATH.
+Use `zroship --version` to check for 0.3.1. From a trusted checkout use `sh install.sh --release v0.3.1`, or `sh install.sh` to build from source with Blood 0.0.29. Add `~/.local/bin` to PATH.
 
 ## Mobile release jobs
 

@@ -1,6 +1,6 @@
 Package {
     name: "ship_updater"
-    version: "0.3.0"
+    version: "0.3.1"
     deps: [
         Dep { name: "ship_client" },
         Dep { name: "ship_install", caps: [.Fs, .Clock, .Process] },
